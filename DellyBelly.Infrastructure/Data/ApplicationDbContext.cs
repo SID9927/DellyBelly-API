@@ -27,6 +27,7 @@ namespace DellyBelly.Infrastructure.Data
         public DbSet<ContactMessage> ContactMessages { get; set; }
         public DbSet<EmailLog> EmailLogs { get; set; }
         public DbSet<SiteSettings> SiteSettings { get; set; }
+        public DbSet<HomeHeroImage> HomeHeroImages { get; set; }
         public DbSet<AdminUser> AdminUsers { get; set; }
         public DbSet<Feedback> Feedbacks { get; set; }
         public DbSet<FeedbackCategory> FeedbackCategories { get; set; }
