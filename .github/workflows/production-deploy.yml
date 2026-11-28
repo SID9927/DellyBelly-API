@@ -42,51 +42,56 @@ jobs:
       - name: Publish API Release
         run: dotnet publish DellyBellyAPI/DellyBelly.API.csproj -c Release -o ./publish
 
-      # Step 6.1: Configure QA Environment Configuration
-      - name: Configure QA Environment
-        if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+      # Step 6.1: Configure Target Environment & Email Secret
+      - name: Configure Environment & Secrets
+        if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/production')
+        env:
+          RESEND_API_KEY: ${{ secrets.RESEND_API_KEY }}
         shell: python
         run: |
           import os
-          import re
+          import xml.etree.ElementTree as ET
+
+          is_prod = os.environ.get("GITHUB_REF") == "refs/heads/production"
+          target_env = "Production" if is_prod else "Staging"
+          resend_api_key = os.environ.get("RESEND_API_KEY", "").strip()
 
           web_config_path = "./publish/web.config"
           if os.path.exists(web_config_path):
-              with open(web_config_path, "r", encoding="utf-8") as f:
-                  content = f.read()
-              
-              # Find and replace ASPNETCORE_ENVIRONMENT value
-              if 'name="ASPNETCORE_ENVIRONMENT"' in content:
-                  content = re.sub(
-                      r'(<environmentVariable\s+name="ASPNETCORE_ENVIRONMENT"\s+value=")[^"]+(")',
-                      r'\g<1>Staging\g<2>',
-                      content
-                  )
-                  print("Configured web.config environment to Staging.")
+              tree = ET.parse(web_config_path)
+              root = tree.getroot()
+              asp_net_core = root.find(".//aspNetCore")
+              if asp_net_core is not None:
+                  env_vars = asp_net_core.find("environmentVariables")
+                  if env_vars is None:
+                      env_vars = ET.SubElement(asp_net_core, "environmentVariables")
+
+                  def upsert_env_var(name, value):
+                      for elem in env_vars.findall("environmentVariable"):
+                          if elem.get("name") == name:
+                              elem.set("value", value)
+                              return
+                      ET.SubElement(env_vars, "environmentVariable", {"name": name, "value": value})
+
+                  upsert_env_var("ASPNETCORE_ENVIRONMENT", target_env)
+                  print(f"Configured web.config environment to {target_env}.")
+
+                  if resend_api_key:
+                      upsert_env_var("EmailSettings__AppPassword", resend_api_key)
+                      print("Injected EmailSettings__AppPassword into web.config.")
+                  else:
+                      print("RESEND_API_KEY secret is not set; skipped EmailSettings__AppPassword injection.")
+
+                  tree.write(web_config_path, encoding="utf-8", xml_declaration=True)
               else:
-                  print("ASPNETCORE_ENVIRONMENT variable not found in web.config to replace.")
-                  
-              with open(web_config_path, "w", encoding="utf-8") as f:
-                  f.write(content)
+                  print("aspNetCore element not found in web.config.")
           else:
               print("web.config not found in publish directory!")
 
-          prod_settings = "./publish/appsettings.Production.json"
-          if os.path.exists(prod_settings):
-              os.remove(prod_settings)
-              print("Deleted appsettings.Production.json from QA publish bundle.")
-
-      # Step 6.2: Configure Production Environment Configuration
-      - name: Configure Production Environment
-        if: github.ref == 'refs/heads/production' && github.event_name == 'push'
-        shell: python
-        run: |
-          import os
-
-          staging_settings = "./publish/appsettings.Staging.json"
-          if os.path.exists(staging_settings):
-              os.remove(staging_settings)
-              print("Deleted appsettings.Staging.json from Production publish bundle.")
+          unused_settings = "./publish/appsettings.Staging.json" if is_prod else "./publish/appsettings.Production.json"
+          if os.path.exists(unused_settings):
+              os.remove(unused_settings)
+              print(f"Deleted {unused_settings} from {target_env} publish bundle.")
 
 
       # Step 6.5: Place App Offline (Production)
