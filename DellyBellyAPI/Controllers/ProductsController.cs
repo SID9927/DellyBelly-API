@@ -11,7 +11,6 @@ namespace DellyBellyAPI.Controllers
 {
     [ApiController]
     [Route("api/[controller]")]
-    //[Authorize(Roles = "super_admin,admin,manager")]
     public class ProductsController : ControllerBase
     {
         private readonly IProductService _productService;
@@ -24,6 +23,7 @@ namespace DellyBellyAPI.Controllers
         }
 
         [HttpGet]
+        [AllowAnonymous]
         public async Task<IActionResult> GetAll()
         {
             var products = await _productService.GetAllAsync();
@@ -35,6 +35,7 @@ namespace DellyBellyAPI.Controllers
         /// GET /api/products/paged?page=1&pageSize=12&category=Pastries&search=croissant&sortBy=low-high
         /// </summary>
         [HttpGet("paged")]
+        [AllowAnonymous]
         public async Task<IActionResult> GetPaged(
             [FromQuery] int page = 1,
             [FromQuery] int pageSize = 12,
@@ -49,6 +50,7 @@ namespace DellyBellyAPI.Controllers
         }
 
         [HttpGet("{id:int}")]
+        [AllowAnonymous]
         public async Task<IActionResult> GetById(int id)
         {
             var product = await _productService.GetByIdAsync(id);
@@ -94,6 +96,7 @@ namespace DellyBellyAPI.Controllers
         }
 
         [HttpPost]
+        [Authorize("Products.Create")]
         public async Task<IActionResult> Create(DellyBellyAPI.DTOs.CreateProductDto productDto)
         {
             var product = new Product
@@ -128,6 +131,7 @@ namespace DellyBellyAPI.Controllers
         }
 
         [HttpPut("{id:int}")]
+        [Authorize("Products.Edit")]
         public async Task<IActionResult> Update(int id, [FromBody] DellyBellyAPI.DTOs.CreateProductDto productDto)
         {
             var existingProduct = await _productService.GetByIdAsync(id);
@@ -166,6 +170,7 @@ namespace DellyBellyAPI.Controllers
         }
 
         [HttpDelete("{id:int}")]
+        [Authorize(Access.Administration)]
         public async Task<IActionResult> Delete(int id)
         {
             var result = await _productService.DeleteAsync(id);
@@ -174,6 +179,7 @@ namespace DellyBellyAPI.Controllers
         }
 
         [HttpPost("{id:int}/upload-photo")]
+        [Authorize("Products.Create")]
         public async Task<IActionResult> UploadProductPhoto(int id, IFormFile file)
         {
             var product = await _productService.GetByIdAsync(id);
@@ -201,6 +207,7 @@ namespace DellyBellyAPI.Controllers
 
         // Fast path: query Images table directly — no need to load the full Product entity
         [HttpGet("{id:int}/photo/{imageId:int}")]
+        [AllowAnonymous]
         public async Task<IActionResult> GetProductPhoto(int id, int imageId)
         {
             var metadata = await _context.Images
@@ -231,6 +238,7 @@ namespace DellyBellyAPI.Controllers
         }
 
         [HttpPut("{id:int}/update-photo/{imageId:int}")]
+        [Authorize("Products.Edit")]
         public async Task<IActionResult> UpdateProductPhoto(int id, int imageId, IFormFile file)
         {
             var product = await _productService.GetByIdAsync(id);
@@ -253,6 +261,7 @@ namespace DellyBellyAPI.Controllers
         }
 
         [HttpDelete("{id:int}/delete-photo/{imageId:int}")]
+        [Authorize(Access.Administration)]
         public async Task<IActionResult> DeleteProductPhoto(int id, int imageId)
         {
             var image = await _context.Images.FirstOrDefaultAsync(i => i.Id == imageId && i.ProductId == id);
@@ -265,6 +274,7 @@ namespace DellyBellyAPI.Controllers
         }
 
         [HttpPut("{id:int}/set-primary/{imageId:int}")]
+        [Authorize("Products.Edit")]
         public async Task<IActionResult> SetPrimaryImage(int id, int imageId)
         {
             var images = await _context.Images

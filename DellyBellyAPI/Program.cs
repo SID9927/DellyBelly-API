@@ -6,16 +6,24 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.AspNetCore.RateLimiting;
 using System.Threading.RateLimiting;
 using System.Text.Json.Serialization;
-using Microsoft.AspNetCore.Authentication.JwtBearer;
-using Microsoft.IdentityModel.Tokens;
-using System.Text;
 using DellyBelly.Shared.Helpers;
 
 var builder = WebApplication.CreateBuilder(args);
+// Framework request-start diagnostics include raw query strings.
+builder.Logging.AddFilter("Microsoft.AspNetCore.Hosting.Diagnostics", LogLevel.Warning);
+builder.Logging.AddFilter("Microsoft.AspNetCore.HttpLogging", LogLevel.None);
 
 // ── Database ─────────────────────────────────────────────────────────────────
+var connection = RuntimeDatabase.Validate(builder.Environment.EnvironmentName,
+    builder.Configuration.GetConnectionString("DefaultConnection"));
+if (!builder.Environment.IsDevelopment() || builder.Configuration["Mailbox:Directory"] != null)
+{
+    var directory = MailboxDirectory.Validate(builder.Configuration["Mailbox:Directory"],
+        builder.Environment.ContentRootPath, builder.Environment.WebRootPath);
+    builder.Configuration.AddInMemoryCollection(new Dictionary<string, string?> { ["Mailbox:Directory"] = directory });
+}
 builder.Services.AddDbContext<ApplicationDbContext>(options =>
-    options.UseSqlServer(builder.Configuration.GetConnectionString("DefaultConnection"),
+    options.UseSqlServer(connection,
         sqlServerOptionsAction: sqlOptions =>
         {
             sqlOptions.EnableRetryOnFailure(
@@ -25,30 +33,7 @@ builder.Services.AddDbContext<ApplicationDbContext>(options =>
         }));
 
 // ── JWT Authentication ────────────────────────────────────────────────────────
-var jwtSecret = builder.Configuration["Jwt:Secret"]
-    ?? throw new InvalidOperationException("Jwt:Secret is not configured.");
-
-builder.Services.AddAuthentication(options =>
-{
-    options.DefaultAuthenticateScheme = JwtBearerDefaults.AuthenticationScheme;
-    options.DefaultChallengeScheme    = JwtBearerDefaults.AuthenticationScheme;
-})
-.AddJwtBearer(options =>
-{
-    options.TokenValidationParameters = new TokenValidationParameters
-    {
-        ValidateIssuer           = true,
-        ValidateAudience         = true,
-        ValidateLifetime         = true,
-        ValidateIssuerSigningKey = true,
-        ValidIssuer              = builder.Configuration["Jwt:Issuer"],
-        ValidAudience            = builder.Configuration["Jwt:Audience"],
-        IssuerSigningKey         = new SymmetricSecurityKey(Encoding.UTF8.GetBytes(jwtSecret)),
-        ClockSkew                = TimeSpan.Zero,
-    };
-});
-
-builder.Services.AddAuthorization();
+AuthSetup.Register(builder);
 builder.Services.AddHealthChecks();
 
 // ── Controllers & JSON ───────────────────────────────────────────────────────
@@ -103,8 +88,11 @@ EmailTemplateHelper.SupportPhone = builder.Configuration["App:SupportPhone"] ?? 
 
 app.UseCors("AllowAll");
 
-app.UseSwagger();
-app.UseSwaggerUI();
+if (app.Environment.IsDevelopment())
+{
+    app.UseSwagger();
+    app.UseSwaggerUI();
+}
 app.UseResponseCompression();
 app.UseMiddleware<RequestResponseLoggingMiddleware>();
 app.UseRateLimiter();
@@ -114,6 +102,6 @@ app.UseAuthentication();
 app.UseAuthorization();
 
 app.MapControllers();
-app.MapHealthChecks("/api/health");
+app.MapHealthChecks("/api/health").AllowAnonymous();
 
 app.Run();

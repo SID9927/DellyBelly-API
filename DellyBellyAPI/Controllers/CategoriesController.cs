@@ -10,7 +10,6 @@ namespace DellyBellyAPI.Controllers
 {
     [ApiController]
     [Route("api/[controller]")]
-    //[Authorize(Roles = "Super_Admin,Admin,Manager")]
     public class CategoriesController :ControllerBase
     {
         private readonly ICategoryService _categoryService;
@@ -22,12 +21,14 @@ namespace DellyBellyAPI.Controllers
             _context = context;
         }
         [HttpGet]
+        [AllowAnonymous]
         public async Task<IActionResult> GetAll()
         {
             var categories = await _categoryService.GetAllAsync();
             return Ok(categories);
         }
         [HttpGet("{id}")]
+        [AllowAnonymous]
         public async Task<IActionResult> GetById(int id)
         {
             var category = await _categoryService.GetByIdAsync(id);
@@ -38,6 +39,7 @@ namespace DellyBellyAPI.Controllers
             return Ok(category);
         }
         [HttpPost]
+        [Authorize("Categories.Create")]
         public async Task<IActionResult> Create(DellyBellyAPI.DTOs.CreateCategoryDto categoryDto)
         {
             var category = new Category
@@ -51,6 +53,7 @@ namespace DellyBellyAPI.Controllers
             return CreatedAtAction(nameof(GetById), new { id = createdCategory.Id }, createdCategory);
         }
         [HttpPut("{id}")]
+        [Authorize("Categories.Edit")]
         public async Task<IActionResult> Update(int id, [FromBody] DellyBellyAPI.DTOs.CreateCategoryDto categoryDto)
         {
             var existingCategory = await _categoryService.GetByIdAsync(id);
@@ -64,6 +67,7 @@ namespace DellyBellyAPI.Controllers
             return Ok(updatedCategory);
         }
         [HttpDelete("{id}")]
+        [Authorize(Access.Administration)]
         public async Task<IActionResult> Delete(int id)
         {
             var result = await _categoryService.DeleteAsync(id);
@@ -75,10 +79,14 @@ namespace DellyBellyAPI.Controllers
         }
 
         [HttpPost("{id}/upload-photo")]
+        [Authorize("Categories.Create")]
         public async Task<IActionResult> UploadCategoryPhoto(int id, IFormFile file)
         {
             var category = await _categoryService.GetByIdAsync(id);
             if (category == null) return NotFound();
+
+            if (category.Image != null && !User.HasClaim(Permissions.Claim, "Categories.Edit"))
+                return Forbid();
 
             using var stream = file.OpenReadStream();
             var (webpBytes, fileName, contentType) = await ImageHelper.CreateWebPImageAsync(stream, file.FileName);
@@ -100,6 +108,7 @@ namespace DellyBellyAPI.Controllers
 
         // Fast path: query Images table directly — avoids loading the entire Category entity
         [HttpGet("{id}/photo")]
+        [AllowAnonymous]
         public async Task<IActionResult> GetCategoryPhoto(int id)
         {
             var metadata = await _context.Images
@@ -130,6 +139,7 @@ namespace DellyBellyAPI.Controllers
         }
 
         [HttpPut("{id}/update-photo")]
+        [Authorize("Categories.Edit")]
         public async Task<IActionResult> UpdateCategoryPhoto(int id, IFormFile file)
         {
             var category = await _categoryService.GetByIdAsync(id);
@@ -164,6 +174,7 @@ namespace DellyBellyAPI.Controllers
         }
 
         [HttpDelete("{id}/delete-photo")]
+        [Authorize(Access.Administration)]
         public async Task<IActionResult> DeleteCategoryPhoto(int id)
         {
             var category = await _categoryService.GetByIdAsync(id);

@@ -12,7 +12,7 @@ namespace DellyBellyAPI.DTOs
     
     public record ResendOtpDto(string Email);
 
-    public record GoogleLoginDto(string Credential);
+    public record GoogleLoginDto(string Credential, string? Otp = null);
 
     public record CheckEmailDto(string Email);
     public record EmailCheckResponseDto(bool Exists);
@@ -23,7 +23,9 @@ namespace DellyBellyAPI.DTOs
         string FullName,
         string MobileNumber,
         string Role,
-        string Avatar
+        string Avatar,
+        string[]? Permissions = null,
+        bool PermissionsEnabled = false
     );
 
     public record CustomerLoginDto(string Email, string Password);
@@ -35,8 +37,9 @@ namespace DellyBellyAPI.DTOs
         string Password, 
         string Address, 
         string Gender, 
-        DateTime DateOfBirth, 
-        string Email);
+        DateTime DateOfBirth,
+        string Email,
+        string? GoogleCredential = null, string? GoogleOtp = null);
 
     public record CustomerAuthResponseDto(
         string Token,

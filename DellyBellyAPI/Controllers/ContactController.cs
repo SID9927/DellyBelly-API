@@ -25,6 +25,7 @@ namespace DellyBellyAPI.Controllers
         }
 
         [HttpPost("send")]
+        [AllowAnonymous]
         public async Task<IActionResult> SendMessage([FromBody] ContactMessageDto dto)
         {
             if (dto == null) return BadRequest();
@@ -63,7 +64,7 @@ namespace DellyBellyAPI.Controllers
         }
 
         [HttpGet("messages")]
-        // [Authorize(Roles = "admin")]
+        [Authorize(Access.Administration)]
         public async Task<IActionResult> GetMessages()
         {
             var messages = await _context.ContactMessages
@@ -74,7 +75,7 @@ namespace DellyBellyAPI.Controllers
         }
 
         [HttpPost("reply")]
-        // [Authorize(Roles = "admin")]
+        [Authorize(Access.Administration)]
         public async Task<IActionResult> ReplyToMessage([FromBody] ContactReplyDto dto)
         {
             if (dto == null || string.IsNullOrWhiteSpace(dto.Email) || string.IsNullOrWhiteSpace(dto.Message))

@@ -47,7 +47,7 @@ namespace DellyBelly.Application.Services
                 var fromEmail = _config["EmailSettings:FromEmail"];
                 if (string.IsNullOrWhiteSpace(fromEmail))
                 {
-                    Console.Error.WriteLine("[EMAIL ERROR]: EmailSettings:FromEmail is not configured.");
+                    Console.Error.WriteLine("Email operation failed.");
                     return false;
                 }
 
@@ -75,9 +75,9 @@ namespace DellyBelly.Application.Services
                 isSuccess = true;
                 return true;
             }
-            catch (Exception ex)
+            catch (Exception)
             {
-                Console.Error.WriteLine($"[EMAIL ERROR]: {ex}");
+                Console.Error.WriteLine("Email operation failed.");
                 return false;
             }
             finally
@@ -111,8 +111,7 @@ namespace DellyBelly.Application.Services
             if (response.IsSuccessStatusCode)
                 return true;
 
-            var errorBody = await response.Content.ReadAsStringAsync();
-            Console.Error.WriteLine($"[RESEND API ERROR] {(int)response.StatusCode}: {errorBody}");
+            Console.Error.WriteLine("Email operation failed.");
             return false;
         }
 
@@ -143,9 +142,9 @@ namespace DellyBelly.Application.Services
                 _context.EmailLogs.Add(log);
                 await _context.SaveChangesAsync();
             }
-            catch (Exception ex)
+            catch (Exception)
             {
-                Console.WriteLine($"[EMAIL LOG ERROR]: {ex.Message}");
+                Console.Error.WriteLine("Email operation failed.");
             }
         }
 

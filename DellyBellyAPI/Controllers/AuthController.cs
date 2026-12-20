@@ -35,14 +35,16 @@ namespace DellyBellyAPI.Controllers
 
         // ── POST /api/auth/login ──────────────────────────────────────────────
         [HttpPost("login")]
+        [AllowAnonymous]
         public async Task<IActionResult> Login([FromBody] LoginDto dto)
         {
             var user = await _db.AdminUsers
                 .FirstOrDefaultAsync(u => u.Email.ToLower() == dto.Email.ToLower() && u.IsActive);
 
-            if (user == null || !BCrypt.Net.BCrypt.Verify(dto.Password, user.PasswordHash))
+            if (user == null || string.IsNullOrEmpty(user.PasswordHash) || !BCrypt.Net.BCrypt.Verify(dto.Password, user.PasswordHash))
                 return Unauthorized(new { message = "Invalid email or password." });
 
+            if (!Access.IsWorkforce(user.Role)) return Unauthorized();
             if (!user.IsEmailVerified)
                 return Unauthorized(new { message = "Please verify your email before logging in." });
 
@@ -50,47 +52,17 @@ namespace DellyBellyAPI.Controllers
             user.LastLoginAt = DateTimeHelper.GetIndianTime();
             await _db.SaveChangesAsync();
 
-            return Ok(BuildResponse(user));
+            var store = HttpContext.RequestServices.GetRequiredService<IGrantStore>();
+            var extra = (await store.Read(user.Id)).Extras.Intersect(Permissions.AllowedExtras(user.Role));
+            return Ok(BuildResponse(user) with {
+                Permissions = Permissions.Defaults(user.Role).Union(extra).Order().ToArray(),
+                PermissionsEnabled = store.Enabled
+            });
         }
 
-        // ── POST /api/auth/register ───────────────────────────────────────────
-        [HttpPost("register")]
-        public async Task<IActionResult> Register([FromBody] RegisterDto dto)
-        {
-            if (await _db.AdminUsers.AnyAsync(u => u.Email.ToLower() == dto.Email.ToLower()))
-                return Conflict(new { message = "An account with this email already exists." });
-
-            var otpCode = new Random().Next(100000, 999999).ToString();
-
-            var user = new AdminUser
-            {
-                FullName = dto.FullName.Trim(),
-                Email = dto.Email.Trim().ToLower(),
-                MobileNumber = dto.MobileNumber.Trim(),
-                PasswordHash = BCrypt.Net.BCrypt.HashPassword(dto.Password),
-                Role = "staff",
-                IsActive = true,
-                CreatedAt = DateTimeHelper.GetIndianTime(),   // IST
-                IsEmailVerified = false,
-                OTP = otpCode,
-                OTPExpiry = DateTimeHelper.GetIndianTime().AddMinutes(10)
-            };
-
-            _db.AdminUsers.Add(user);
-            await _db.SaveChangesAsync();
-
-            await _emailService.SendEmailAsync(
-                user.Email,
-                "Verify Your Delly Belly Account",
-                EmailTemplateHelper.GetOtpVerificationTemplate(user.FullName, otpCode),
-                "otp_verification"
-            );
-
-            return Ok(new { message = "Account created successfully. Please check your email for the verification code.", email = user.Email });
-        }
-
-        // ── POST /api/auth/verify-otp ─────────────────────────────────────────
         [HttpPost("verify-otp")]
+        [Microsoft.AspNetCore.RateLimiting.EnableRateLimiting("verification")]
+        [AllowAnonymous]
         public async Task<IActionResult> VerifyOtp([FromBody] VerifyOtpDto dto)
         {
             var user = await _db.AdminUsers.FirstOrDefaultAsync(u => u.Email.ToLower() == dto.Email.ToLower() && u.IsActive);
@@ -98,7 +70,7 @@ namespace DellyBellyAPI.Controllers
 
             if (user.IsEmailVerified) return BadRequest(new { message = "Email is already verified. You can sign in." });
 
-            if (user.OTP != dto.OTP || user.OTPExpiry < DateTimeHelper.GetIndianTime())
+            if (string.IsNullOrWhiteSpace(dto.OTP) || user.OTPExpiry == null || user.OTP != dto.OTP || user.OTPExpiry < DateTimeHelper.GetIndianTime())
                 return BadRequest(new { message = "Invalid or expired OTP." });
 
             user.IsEmailVerified = true;
@@ -111,6 +83,8 @@ namespace DellyBellyAPI.Controllers
 
         // ── POST /api/auth/resend-otp ─────────────────────────────────────────
         [HttpPost("resend-otp")]
+        [Microsoft.AspNetCore.RateLimiting.EnableRateLimiting("verification")]
+        [AllowAnonymous]
         public async Task<IActionResult> ResendOtp([FromBody] ResendOtpDto dto)
         {
             var user = await _db.AdminUsers.FirstOrDefaultAsync(u => u.Email.ToLower() == dto.Email.ToLower() && u.IsActive);
@@ -118,7 +92,7 @@ namespace DellyBellyAPI.Controllers
 
             if (user.IsEmailVerified) return BadRequest(new { message = "Email is already verified. You can sign in." });
 
-            var otpCode = new Random().Next(100000, 999999).ToString();
+            var otpCode = RandomNumberGenerator.GetInt32(100000, 1000000).ToString();
             user.OTP = otpCode;
             user.OTPExpiry = DateTimeHelper.GetIndianTime().AddMinutes(10);
             await _db.SaveChangesAsync();
@@ -135,6 +109,8 @@ namespace DellyBellyAPI.Controllers
 
         // ── POST /api/auth/forgot-password ───────────────────────────────────
         [HttpPost("forgot-password")]
+        [Microsoft.AspNetCore.RateLimiting.EnableRateLimiting("verification")]
+        [AllowAnonymous]
         public async Task<IActionResult> ForgotPassword([FromBody] ForgotPasswordDto dto)
         {
             var user = await _db.AdminUsers
@@ -164,6 +140,7 @@ namespace DellyBellyAPI.Controllers
 
         // ── POST /api/auth/reset-password ─────────────────────────────────────
         [HttpPost("reset-password")]
+        [AllowAnonymous]
         public async Task<IActionResult> ResetPassword([FromBody] ResetPasswordDto dto)
         {
             var nowIst = DateTimeHelper.GetIndianTime();
@@ -184,18 +161,31 @@ namespace DellyBellyAPI.Controllers
         }
 
         // ── GET /api/auth/me ──────────────────────────────────────────────────
+        [HttpGet("permission-changes")]
+        [Authorize(Access.Workforce)]
+        public async Task<IActionResult> WaitForChanges([FromServices] PermissionChanges changes, CancellationToken cancellation)
+        {
+            if (!HttpContext.RequestServices.GetRequiredService<IGrantStore>().Enabled) return NotFound();
+            await changes.Wait(User.Subject(), cancellation);
+            return NoContent();
+        }
+
         [HttpGet("me")]
-        [Authorize]
+        [Authorize(Access.Workforce)]
         public async Task<IActionResult> Me()
         {
+            var subjectId = User.Subject();
             var emailClaim = User.FindFirstValue(ClaimTypes.Email);
             if (emailClaim == null) return Unauthorized();
 
             var user = await _db.AdminUsers
-                .FirstOrDefaultAsync(u => u.Email == emailClaim && u.IsActive);
+                .FirstOrDefaultAsync(u => u.Id == subjectId && u.Email == emailClaim && u.IsActive);
             if (user == null) return Unauthorized();
 
-            return Ok(BuildResponse(user, includeToken: false));
+            return Ok(BuildResponse(user, includeToken: false) with {
+                Permissions = User.Effective(),
+                PermissionsEnabled = HttpContext.RequestServices.GetRequiredService<IGrantStore>().Enabled
+            });
         }
 
         // ── Helpers ───────────────────────────────────────────────────────────
@@ -205,7 +195,7 @@ namespace DellyBellyAPI.Controllers
             FullName: user.FullName,
             MobileNumber: user.MobileNumber,
             Role: user.Role,
-            Avatar: string.Concat(user.FullName.Split(' ').Select(n => n[0]))
+            Avatar: string.Concat(user.FullName.Split(' ', StringSplitOptions.RemoveEmptyEntries).Select(n => n[0]))
         );
 
         private string GenerateJwt(AdminUser user)

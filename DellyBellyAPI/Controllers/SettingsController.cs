@@ -21,6 +21,7 @@ namespace DellyBellyAPI.Controllers
         }
 
         [HttpGet]
+        [AllowAnonymous]
         public async Task<IActionResult> Get()
         {
             var settings = await _context.SiteSettings.FirstOrDefaultAsync();
@@ -46,11 +47,16 @@ namespace DellyBellyAPI.Controllers
                 _context.SiteSettings.Add(settings);
                 await _context.SaveChangesAsync();
             }
-            return Ok(settings);
+            return Ok(new {
+                settings.Id, settings.StoreName, settings.Tagline, settings.Email, settings.Phone,
+                settings.WhatsApp, settings.Address, settings.SwiggyUrl, settings.ZomatoUrl,
+                settings.MagicPinUrl, settings.BusinessHoursJson, settings.AnnouncementEnabled,
+                settings.AnnouncementText, settings.AnnouncementVisibility, settings.UpdatedAt
+            });
         }
 
         [HttpPut]
-        [Authorize(Roles = "super_admin,admin,manager,staff")]
+        [Authorize(Access.Administration)]
         public async Task<IActionResult> Update(SiteSettingsDto dto)
         {
             var settings = await _context.SiteSettings.FirstOrDefaultAsync();

@@ -9,7 +9,6 @@ namespace DellyBellyAPI.Controllers
 {
     [ApiController]
     [Route("api/[controller]")]
-    [Authorize] // Wishlist requires login
     public class WishlistController : ControllerBase
     {
         private readonly IWishlistService _wishlistService;
@@ -20,6 +19,7 @@ namespace DellyBellyAPI.Controllers
         }
 
         [HttpGet]
+        [Authorize(Access.Customer)]
         public async Task<IActionResult> GetWishlist()
         {
             var userIdStr = User.FindFirstValue(ClaimTypes.NameIdentifier);
@@ -30,6 +30,7 @@ namespace DellyBellyAPI.Controllers
         }
 
         [HttpPost("toggle/{productId}")]
+        [Authorize(Access.Customer)]
         public async Task<IActionResult> ToggleWishlist(int productId)
         {
             var userIdStr = User.FindFirstValue(ClaimTypes.NameIdentifier);
@@ -40,6 +41,7 @@ namespace DellyBellyAPI.Controllers
         }
 
         [HttpDelete("clear")]
+        [Authorize(Access.Customer)]
         public async Task<IActionResult> ClearWishlist()
         {
             var userIdStr = User.FindFirstValue(ClaimTypes.NameIdentifier);

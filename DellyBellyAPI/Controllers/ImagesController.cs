@@ -17,6 +17,7 @@ namespace DellyBelly.API.Controllers
         }
 
         [HttpPost("upload")]
+        [Authorize(Access.Administration)]
         public async Task<IActionResult> UploadImage(IFormFile file)
         {
             if (file == null || file.Length == 0)
@@ -39,10 +40,11 @@ namespace DellyBelly.API.Controllers
         }
 
         [HttpGet("{id}")]
+        [AllowAnonymous]
         public async Task<IActionResult> GetImage(int id)
         {
             var image = await _context.Images.FindAsync(id);
-            if (image == null) return NotFound();
+            if (image == null || (image.ProductId == null && image.CategoryId == null)) return NotFound();
 
             return File(image.Data, image.ContentType, image.FileName);
         }
