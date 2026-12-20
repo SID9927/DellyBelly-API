@@ -1,0 +1,91 @@
+<!doctype html><meta charset="utf-8"><title>Isolated browser QA</title>
+<script type="module">
+const results = [];
+let step = 'initialization';
+const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
+const check = async (label, predicate) => {
+    step = label;
+    for (let i = 0; i < 60; i++) {
+        if (predicate()) { results.push(label); return; }
+        await pause(100);
+    }
+    throw Error("timeout");
+};
+const openTab = (path, name) => window.open(path, name);
+const text = tab => tab.document.body?.innerText.toLowerCase() || '';
+const change = (element, value) => {
+    const w = element.ownerDocument.defaultView;
+    const proto = element.tagName === 'SELECT' ? w.HTMLSelectElement.prototype : w.HTMLInputElement.prototype;
+    Object.getOwnPropertyDescriptor(proto, 'value').set.call(element, value);
+    element.dispatchEvent(new w.Event(element.tagName === 'SELECT' ? 'change' : 'input', { bubbles: true }));
+};
+const session = async role => {
+    const customer = role === 'customer';
+    const res = await fetch('/api/' + (customer ? 'customer-auth' : 'auth') + '/login', {
+        method:'POST', headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({email:role+'@example.invalid', password:'QA_PASSWORD'})
+    });
+    if (!res.ok) throw Error('login');
+    localStorage.setItem(customer ? 'userJwt' : 'adminJwt', (await res.json()).token);
+};
+const report = value => fetch('/qa/result', {method:'POST',body:value});
+try {
+    const visitor = openTab('/menu','visitor');
+    await check('anonymous catalogue', () => text(visitor).includes('fixture cake'));
+    await session('customer');
+    const customer = openTab('/profile','customer');
+    await check('customer profile', () => text(customer).includes('profile details'));
+    const cms = openTab('/admin/login','cms');
+    const find = selector => cms.document.querySelector(selector);
+    await check('CMS login form', () => find('input[type=password]'));
+    change(find('input[type=email]'),'staff@example.invalid');
+    change(find('input[type=password]'),'QA_PASSWORD');
+    find('form').requestSubmit();
+    await check('staff dashboard', () => text(cms).includes('total products'));
+    cms.location.href='/admin/users';
+    await check('staff guard', () => cms.location.pathname==='/admin' && text(cms).includes('total products'));
+    // A separate operator changes rights while the staff browser stays signed in.
+    const operator = (await (await fetch('/api/auth/login', { method:'POST',
+        headers:{'Content-Type':'application/json'},body:JSON.stringify({email:'admin@example.invalid',password:'QA_PASSWORD'})
+    })).json()).token;
+    const update = (revision, extras) => fetch('/api/admin-users/1/permissions',{ method:'PUT',
+        headers:{'Content-Type':'application/json', Authorization:'Bearer '+operator},
+        body:JSON.stringify({role:'staff',revision,extras}) });
+    const galleryLink = () => cms.document.querySelector('a[href="/admin/gallery"]');
+    await pause(400);
+    await update(0,['Gallery.View']);
+    await check('live grant', galleryLink);
+    await pause(1800);
+    await update(1,[]);
+    await check('live revoke', () => !galleryLink());
+    await session('manager');
+    await check('manager restore', () => text(cms).includes('manager'));
+    cms.location.href='/admin/products';
+    await check('manager products', () => text(cms).includes('add product') && text(cms).includes('fixture cake'));
+    const previous = cms.document;
+    await session('admin');
+    await check('admin restore', () => cms.document !== previous && text(cms).includes('add product'));
+    cms.location.href='/admin/users';
+    await check('admin users', () => text(cms).includes('manage permissions'));
+    const select = find('select');
+    change(select, '1');
+    await check('staff permissions', () => text(cms).includes('gallery') && find('input[type=checkbox]'));
+    const right = () => [...cms.document.querySelectorAll('label')].find(l=>l.innerText.includes('Gallery / View'))?.querySelector('input');
+    await check('grant control', () => right() && !right().disabled);
+    right().click();
+    const button = label => [...cms.document.querySelectorAll('button')].find(el=>el.innerText.toLowerCase()===label);
+    button('save permissions').click();
+    await check('save extras',()=>text(cms).includes('permissions saved') && right()?.checked);
+    button('reset to role defaults').click();
+    await check('reset extras',()=>text(cms).includes('role defaults restored') && !right()?.checked);
+    const previousAdmin = cms.document;
+    await session('super_admin');
+    await check('super admin restore',()=>cms.document !== previousAdmin && text(cms).includes('manage permissions') && find('select option[value="3"]'));
+    localStorage.setItem('adminJwt','QA_EXPIRED');
+    await check('expired admin session',()=>cms.location.pathname==='/admin/login' && !localStorage.getItem('adminJwt'));
+    await check('customer preserved',()=>localStorage.getItem('userJwt') && text(customer).includes('profile details'));
+    localStorage.removeItem('userJwt');
+    await check('cross-tab logout',()=>customer.location.pathname==='/');
+    await report('PASS '+results.join(', '));
+} catch { await report('FAIL '+step+' after '+results.length); }
+</script>

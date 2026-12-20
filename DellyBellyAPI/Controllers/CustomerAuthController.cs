@@ -3,7 +3,6 @@ using DellyBelly.Domain.Entities;
 using DellyBelly.Infrastructure.Data;
 using DellyBelly.Shared.Helpers;
 using DellyBellyAPI.DTOs;
-using Google.Apis.Auth;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
@@ -24,22 +23,27 @@ namespace DellyBellyAPI.Controllers
         private readonly IEmailService _emailService;
         private readonly IConfiguration _config;
         private readonly IMemoryCache _cache;
+        private readonly MailboxChallenges _challenges;
+        private readonly IGoogleIdentity _google;
 
-        public CustomerAuthController(ApplicationDbContext db, IEmailService emailService, IConfiguration config, IMemoryCache cache)
+        public CustomerAuthController(ApplicationDbContext db, IEmailService emailService, IConfiguration config, IMemoryCache cache, IGoogleIdentity google, MailboxChallenges challenges)
         {
             _db = db;
             _emailService = emailService;
             _config = config;
             _cache = cache;
+            _google = google;
+            _challenges = challenges;
         }
 
         [HttpPost("login")]
+        [AllowAnonymous]
         public async Task<IActionResult> Login([FromBody] CustomerLoginDto dto)
         {
             var user = await _db.Customers
                 .FirstOrDefaultAsync(u => u.Email.ToLower() == dto.Email.ToLower());
 
-            if (user == null || !BCrypt.Net.BCrypt.Verify(dto.Password, user.PasswordHash))
+            if (user == null || string.IsNullOrEmpty(user.PasswordHash) || !BCrypt.Net.BCrypt.Verify(dto.Password, user.PasswordHash))
                 return Unauthorized(new { message = "Invalid email or password." });
 
             if (!user.IsEmailVerified)
@@ -49,56 +53,74 @@ namespace DellyBellyAPI.Controllers
         }
 
         [HttpPost("google-login")]
+        [Microsoft.AspNetCore.RateLimiting.EnableRateLimiting("verification")]
+        [AllowAnonymous]
         public async Task<IActionResult> GoogleLogin([FromBody] GoogleLoginDto dto)
         {
-            var clientId = _config["GoogleSettings:ClientId"];
-            if (string.IsNullOrEmpty(clientId) || clientId == "YOUR_GOOGLE_CLIENT_ID_HERE")
-                return BadRequest(new { message = "Google Login is not fully configured." });
+            var identity = await _google.Verify(dto.Credential);
+            if (identity == null) return Unauthorized(new { message = "Invalid Google identity." });
+            var user = await _db.Customers.FirstOrDefaultAsync(u => u.Email.ToLower() == identity.Email);
+            if (user == null)
+                return NotFound(new { message = "Account not found", identity.Email,
+                    firstName = identity.First, lastName = identity.Last });
 
+            var challenge = await ConfirmMailbox(identity, dto.Otp);
+            if (challenge != null) return challenge;
+            if (!user.IsEmailVerified)
+            {
+                // Never adopt a password or recovery proof supplied before ownership was established.
+                user.PasswordHash = string.Empty;
+                user.PasswordResetToken = null;
+                user.PasswordResetTokenExpiry = null;
+                user.IsEmailVerified = true;
+                user.OTP = null;
+                user.OTPExpiry = null;
+                await _db.SaveChangesAsync();
+            }
+            return Ok(BuildResponse(user));
+        }
+
+        // Google is not authoritative for third-party mailboxes outside Workspace.
+        private async Task<IActionResult?> ConfirmMailbox(GoogleIdentity identity, string? input)
+        {
+            if (identity.OwnsMailbox) return null;
+            var issue = string.IsNullOrEmpty(input);
+            var otp = issue ? RandomNumberGenerator.GetInt32(100000, 1000000).ToString() : input!;
             try
             {
-                var settings = new GoogleJsonWebSignature.ValidationSettings() { Audience = new List<string>() { clientId } };
-                var payload = await GoogleJsonWebSignature.ValidateAsync(dto.Credential, settings);
-
-                if (payload == null) return Unauthorized(new { message = "Invalid Google token." });
-
-                var user = await _db.Customers.FirstOrDefaultAsync(u => u.Email.ToLower() == payload.Email.ToLower());
-                
-                if (user == null)
-                {
-                    return NotFound(new 
-                    { 
-                        message = "Account not found", 
-                        email = payload.Email, 
-                        firstName = payload.GivenName ?? payload.Name ?? "", 
-                        lastName = payload.FamilyName ?? "" 
-                    });
-                }
-
-                // Google has already verified this email — mark it verified if not already
-                if (!user.IsEmailVerified)
-                {
-                    user.IsEmailVerified = true;
-                    user.OTP = null;
-                    user.OTPExpiry = null;
-                    await _db.SaveChangesAsync();
-                }
-
-                return Ok(BuildResponse(user));
+                if (!_challenges.Process(identity, otp, issue))
+                    return BadRequest(new { message = "Invalid or expired code. Request a new code if needed." });
             }
-            catch (InvalidJwtException)
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or CryptographicException)
             {
-                return Unauthorized(new { message = "Invalid Google token." });
+                return StatusCode(503, new { message = "Verification temporarily unavailable." });
             }
+            if (!issue) return null;
+            if (!await _emailService.SendEmailAsync(identity.Email, "Verify your email",
+                    EmailTemplateHelper.GetOtpVerificationTemplate(identity.First, otp), "otp_verification"))
+                return StatusCode(503, new { message = "Could not send verification code." });
+            return Accepted(new { requiresOtp = true, identity.Email });
         }
 
         [HttpPost("register")]
+        [Microsoft.AspNetCore.RateLimiting.EnableRateLimiting("verification")]
+        [AllowAnonymous]
         public async Task<IActionResult> Register([FromBody] CustomerRegisterDto dto)
         {
-            if (await _db.Customers.AnyAsync(u => u.Email.ToLower() == dto.Email.ToLower()))
+            var email = dto.Email.Trim().ToLowerInvariant();
+            var social = !string.IsNullOrWhiteSpace(dto.GoogleCredential);
+            if (social)
+            {
+                var proof = await _google.Verify(dto.GoogleCredential!);
+                if (proof == null || proof.Email != email) return Unauthorized();
+                var challenge = await ConfirmMailbox(proof, dto.GoogleOtp);
+                if (challenge != null) return challenge;
+            }
+            else if (string.IsNullOrWhiteSpace(dto.Password))
+                return BadRequest(new { message = "A password is required for email signup." });
+            if (await _db.Customers.AnyAsync(u => u.Email.ToLower() == email))
                 return Conflict(new { message = "An account with this email already exists." });
-
-            var otpCode = new Random().Next(100000, 999999).ToString();
+            var otpCode = RandomNumberGenerator.GetInt32(100000, 1000000).ToString();
             string fullName = dto.FirstName.Trim() + (string.IsNullOrWhiteSpace(dto.LastName) ? "" : " " + dto.LastName.Trim());
 
             var user = new Customer
@@ -106,20 +128,20 @@ namespace DellyBellyAPI.Controllers
                 FullName = fullName,
                 Email = dto.Email.Trim().ToLower(),
                 PhoneNumber = dto.Mobile.Trim(),
-                PasswordHash = string.IsNullOrWhiteSpace(dto.Password) ? string.Empty : BCrypt.Net.BCrypt.HashPassword(dto.Password),
+                PasswordHash = social ? string.Empty : BCrypt.Net.BCrypt.HashPassword(dto.Password),
                 Address = dto.Address?.Trim() ?? "",
                 Gender = dto.Gender,
                 DateOfBirth = dto.DateOfBirth,
                 CreatedAt = DateTimeHelper.GetIndianTime(),
-                IsEmailVerified = string.IsNullOrWhiteSpace(dto.Password), // Auto-verify if no password (Google signup)
-                OTP = string.IsNullOrWhiteSpace(dto.Password) ? null : otpCode,
-                OTPExpiry = string.IsNullOrWhiteSpace(dto.Password) ? null : DateTimeHelper.GetIndianTime().AddMinutes(10)
+                IsEmailVerified = social,
+                OTP = social ? null : otpCode,
+                OTPExpiry = social ? null : DateTimeHelper.GetIndianTime().AddMinutes(10)
             };
 
             _db.Customers.Add(user);
             await _db.SaveChangesAsync();
 
-            if (string.IsNullOrWhiteSpace(dto.Password))
+            if (social)
             {
                 // Google Signup
                 await _emailService.SendEmailAsync(
@@ -142,6 +164,8 @@ namespace DellyBellyAPI.Controllers
         }
 
         [HttpPost("verify-otp")]
+        [Microsoft.AspNetCore.RateLimiting.EnableRateLimiting("verification")]
+        [AllowAnonymous]
         public async Task<IActionResult> VerifyOtp([FromBody] VerifyOtpDto dto)
         {
             var user = await _db.Customers.FirstOrDefaultAsync(u => u.Email.ToLower() == dto.Email.ToLower());
@@ -149,7 +173,7 @@ namespace DellyBellyAPI.Controllers
 
             if (user.IsEmailVerified) return BadRequest(new { message = "Email is already verified. You can sign in." });
 
-            if (user.OTP != dto.OTP || user.OTPExpiry < DateTimeHelper.GetIndianTime())
+            if (string.IsNullOrWhiteSpace(dto.OTP) || user.OTPExpiry == null || user.OTP != dto.OTP || user.OTPExpiry < DateTimeHelper.GetIndianTime())
                 return BadRequest(new { message = "Invalid or expired OTP." });
 
             user.IsEmailVerified = true;
@@ -161,6 +185,8 @@ namespace DellyBellyAPI.Controllers
         }
 
         [HttpPost("resend-otp")]
+        [Microsoft.AspNetCore.RateLimiting.EnableRateLimiting("verification")]
+        [AllowAnonymous]
         public async Task<IActionResult> ResendOtp([FromBody] ResendOtpDto dto)
         {
             var user = await _db.Customers.FirstOrDefaultAsync(u => u.Email.ToLower() == dto.Email.ToLower());
@@ -168,7 +194,7 @@ namespace DellyBellyAPI.Controllers
 
             if (user.IsEmailVerified) return BadRequest(new { message = "Email is already verified. You can sign in." });
 
-            var otpCode = new Random().Next(100000, 999999).ToString();
+            var otpCode = RandomNumberGenerator.GetInt32(100000, 1000000).ToString();
             user.OTP = otpCode;
             user.OTPExpiry = DateTimeHelper.GetIndianTime().AddMinutes(10);
             await _db.SaveChangesAsync();
@@ -184,6 +210,7 @@ namespace DellyBellyAPI.Controllers
         }
 
         [HttpPost("check-email")]
+        [AllowAnonymous]
         public async Task<IActionResult> CheckEmail([FromBody] CheckEmailDto dto)
         {
             var exists = await _db.Customers.AnyAsync(u => u.Email.ToLower() == dto.Email.ToLower());
@@ -191,6 +218,8 @@ namespace DellyBellyAPI.Controllers
         }
 
         [HttpPost("forgot-password")]
+        [Microsoft.AspNetCore.RateLimiting.EnableRateLimiting("verification")]
+        [AllowAnonymous]
         public async Task<IActionResult> ForgotPassword([FromBody] ForgotPasswordDto dto)
         {
             var user = await _db.Customers
@@ -217,6 +246,7 @@ namespace DellyBellyAPI.Controllers
         }
 
         [HttpPost("reset-password")]
+        [AllowAnonymous]
         public async Task<IActionResult> ResetPassword([FromBody] ResetPasswordDto dto)
         {
             var nowIst = DateTimeHelper.GetIndianTime();
@@ -246,28 +276,30 @@ namespace DellyBellyAPI.Controllers
         }
 
         [HttpGet("me")]
-        [Authorize]
+        [Authorize(Access.Customer)]
         public async Task<IActionResult> Me()
         {
+            var subjectId = User.Subject();
             var emailClaim = User.FindFirstValue(ClaimTypes.Email);
             if (emailClaim == null) return Unauthorized();
 
             var user = await _db.Customers
-                .FirstOrDefaultAsync(u => u.Email == emailClaim);
+                .FirstOrDefaultAsync(u => u.Id == subjectId && u.Email == emailClaim);
             if (user == null) return Unauthorized();
 
             return Ok(BuildResponse(user, includeToken: false));
         }
 
         [HttpPut("profile")]
-        [Authorize]
+        [Authorize(Access.Customer)]
         public async Task<IActionResult> UpdateProfile([FromBody] UpdateCustomerProfileDto dto)
         {
+            var subjectId = User.Subject();
             var emailClaim = User.FindFirstValue(ClaimTypes.Email);
             if (emailClaim == null) return Unauthorized();
 
             var user = await _db.Customers
-                .FirstOrDefaultAsync(u => u.Email == emailClaim);
+                .FirstOrDefaultAsync(u => u.Id == subjectId && u.Email == emailClaim);
             if (user == null) return Unauthorized();
 
             user.FullName = dto.FullName;
@@ -283,9 +315,10 @@ namespace DellyBellyAPI.Controllers
         }
 
         [HttpPost("change-password")]
-        [Authorize]
+        [Authorize(Access.Customer)]
         public async Task<IActionResult> ChangePassword([FromBody] ChangePasswordDto dto)
         {
+            var subjectId = User.Subject();
             var emailClaim = User.FindFirstValue(ClaimTypes.Email);
             if (emailClaim == null) return Unauthorized();
 
@@ -303,7 +336,7 @@ namespace DellyBellyAPI.Controllers
                 }
             }
 
-            var user = await _db.Customers.FirstOrDefaultAsync(u => u.Email == emailClaim);
+            var user = await _db.Customers.FirstOrDefaultAsync(u => u.Id == subjectId && u.Email == emailClaim);
             if (user == null) return Unauthorized();
 
             // If user has a password, verify the old one

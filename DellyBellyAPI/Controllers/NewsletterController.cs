@@ -24,6 +24,7 @@ namespace DellyBellyAPI.Controllers
         }
 
         [HttpPost("subscribe")]
+        [AllowAnonymous]
         public async Task<IActionResult> Subscribe([FromBody] NewsletterSubscribeDto dto)
         {
             if (dto == null || string.IsNullOrWhiteSpace(dto.Email))
@@ -67,7 +68,7 @@ namespace DellyBellyAPI.Controllers
         }
 
         [HttpGet("subscribers")]
-        // Consider adding [Authorize] here for admin only access later
+        [Authorize(Access.Administration)]
         public async Task<IActionResult> GetSubscribers()
         {
             var subscribers = await _context.NewsletterSubscriptions
@@ -78,6 +79,7 @@ namespace DellyBellyAPI.Controllers
         }
 
         [HttpPost("broadcast")]
+        [Authorize(Access.Administration)]
         public async Task<IActionResult> Broadcast([FromBody] BroadcastDto dto)
         {
             if (string.IsNullOrWhiteSpace(dto.Subject) || string.IsNullOrWhiteSpace(dto.Content))
@@ -114,6 +116,7 @@ namespace DellyBellyAPI.Controllers
         }
 
         [HttpGet("quota")]
+        [Authorize(Access.Administration)]
         public async Task<IActionResult> GetQuotaStatus()
         {
             var remaining = await _emailService.GetRemainingQuotaAsync();

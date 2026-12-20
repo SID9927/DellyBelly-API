@@ -10,7 +10,6 @@ namespace DellyBellyAPI.Controllers
 {
     [ApiController]
     [Route("api/customer/addresses")]
-    [Authorize]
     public class CustomerAddressController : ControllerBase
     {
         private readonly ApplicationDbContext _db;
@@ -28,6 +27,7 @@ namespace DellyBellyAPI.Controllers
         }
 
         [HttpGet]
+        [Authorize(Access.Customer)]
         public async Task<IActionResult> GetAddresses()
         {
             var customerId = GetCustomerId();
@@ -44,6 +44,7 @@ namespace DellyBellyAPI.Controllers
         }
 
         [HttpPost]
+        [Authorize(Access.Customer)]
         public async Task<IActionResult> AddAddress([FromBody] CreateCustomerAddressDto dto)
         {
             var customerId = GetCustomerId();
@@ -77,6 +78,7 @@ namespace DellyBellyAPI.Controllers
         }
 
         [HttpDelete("{id}")]
+        [Authorize(Access.Customer)]
         public async Task<IActionResult> DeleteAddress(int id)
         {
             var customerId = GetCustomerId();
@@ -103,6 +105,7 @@ namespace DellyBellyAPI.Controllers
         }
 
         [HttpPut("{id}/default")]
+        [Authorize(Access.Customer)]
         public async Task<IActionResult> SetDefaultAddress(int id)
         {
             var customerId = GetCustomerId();

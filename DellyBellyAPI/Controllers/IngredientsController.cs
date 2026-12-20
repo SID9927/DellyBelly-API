@@ -24,6 +24,7 @@ namespace DellyBellyAPI.Controllers
 
         /// <summary>GET /api/ingredients — all active ingredients with their category</summary>
         [HttpGet]
+        [AllowAnonymous]
         public async Task<IActionResult> GetAll()
         {
             var ingredients = await _ingredientService.GetAllAsync();
@@ -43,6 +44,7 @@ namespace DellyBellyAPI.Controllers
         /// Used by the ProductForm to load relevant ingredients when a category is selected.
         /// </summary>
         [HttpGet("by-category/{categoryId:int}")]
+        [AllowAnonymous]
         public async Task<IActionResult> GetByCategory(int categoryId)
         {
             var ingredients = await _ingredientService.GetByCategoryAsync(categoryId);
@@ -57,6 +59,7 @@ namespace DellyBellyAPI.Controllers
 
         /// <summary>GET /api/ingredients/{id}</summary>
         [HttpGet("{id:int}")]
+        [AllowAnonymous]
         public async Task<IActionResult> GetById(int id)
         {
             var ingredient = await _ingredientService.GetByIdAsync(id);
@@ -74,6 +77,7 @@ namespace DellyBellyAPI.Controllers
 
         /// <summary>POST /api/ingredients</summary>
         [HttpPost]
+        [Authorize("Ingredients.Create")]
         public async Task<IActionResult> Create([FromBody] CreateIngredientDto dto)
         {
             var ingredient = new Ingredient
@@ -97,6 +101,7 @@ namespace DellyBellyAPI.Controllers
 
         /// <summary>PUT /api/ingredients/{id}</summary>
         [HttpPut("{id:int}")]
+        [Authorize("Ingredients.Edit")]
         public async Task<IActionResult> Update(int id, [FromBody] CreateIngredientDto dto)
         {
             var existing = await _ingredientService.GetByIdAsync(id);
@@ -114,6 +119,7 @@ namespace DellyBellyAPI.Controllers
 
         /// <summary>DELETE /api/ingredients/{id}</summary>
         [HttpDelete("{id:int}")]
+        [Authorize(Access.Administration)]
         public async Task<IActionResult> Delete(int id)
         {
             var result = await _ingredientService.DeleteAsync(id);

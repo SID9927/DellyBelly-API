@@ -30,6 +30,7 @@ namespace DellyBellyAPI.Controllers
         }
 
         [HttpGet("bestsellers")]
+        [AllowAnonymous]
         public async Task<IActionResult> GetBestSellers()
         {
             var products = await _productService.GetBestSellersAsync(10); // Default to 10
@@ -37,6 +38,7 @@ namespace DellyBellyAPI.Controllers
         }
 
         [HttpGet("recommended")]
+        [AllowAnonymous]
         public async Task<IActionResult> GetRecommended()
         {
             var products = await _productService.GetRecommendedAsync(10); // Default to 10
@@ -47,6 +49,7 @@ namespace DellyBellyAPI.Controllers
         /// Returns metadata for the 3 home page hero image slots (omits binary data).
         /// </summary>
         [HttpGet("hero-images")]
+        [AllowAnonymous]
         public async Task<IActionResult> GetHeroImages()
         {
             var stored = await _context.HomeHeroImages
@@ -75,6 +78,7 @@ namespace DellyBellyAPI.Controllers
         /// Streams the WebP bytes for a configured home hero image slot (1..3).
         /// </summary>
         [HttpGet("hero-images/{slotOrder:int}/photo")]
+        [AllowAnonymous]
         public async Task<IActionResult> GetHeroImagePhoto(int slotOrder)
         {
             if (slotOrder < 1 || slotOrder > DefaultHeroSlots.Length)
@@ -110,7 +114,7 @@ namespace DellyBellyAPI.Controllers
         /// Uploads or replaces a home hero image slot (1..3), converting it to WebP.
         /// </summary>
         [HttpPut("hero-images/{slotOrder:int}")]
-        [Authorize(Roles = "super_admin,admin,manager,staff")]
+        [Authorize(Access.Administration)]
         public async Task<IActionResult> UpsertHeroImage(int slotOrder, IFormFile file, [FromForm] string? label = null)
         {
             if (slotOrder < 1 || slotOrder > DefaultHeroSlots.Length)
@@ -169,7 +173,7 @@ namespace DellyBellyAPI.Controllers
         /// Deletes a custom DB hero image for a slot so it reverts to the default static asset.
         /// </summary>
         [HttpDelete("hero-images/{slotOrder:int}")]
-        [Authorize(Roles = "super_admin,admin,manager,staff")]
+        [Authorize(Access.Administration)]
         public async Task<IActionResult> DeleteHeroImage(int slotOrder)
         {
             if (slotOrder < 1 || slotOrder > DefaultHeroSlots.Length)

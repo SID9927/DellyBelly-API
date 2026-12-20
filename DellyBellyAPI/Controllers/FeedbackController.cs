@@ -25,6 +25,7 @@ namespace DellyBellyAPI.Controllers
         // --- Categories ---
 
         [HttpGet("categories")]
+        [AllowAnonymous]
         public async Task<IActionResult> GetCategories()
         {
             var categories = await _feedbackService.GetAllCategoriesAsync();
@@ -32,7 +33,7 @@ namespace DellyBellyAPI.Controllers
         }
 
         [HttpPost("categories")]
-        //[Authorize(Roles = "super_admin,admin")]
+        [Authorize("FeedbackCategories.Create")]
         public async Task<IActionResult> CreateCategory([FromBody] CreateFeedbackCategoryDto dto)
         {
             var category = new FeedbackCategory
@@ -46,7 +47,7 @@ namespace DellyBellyAPI.Controllers
         }
 
         [HttpPut("categories/{id}")]
-        //[Authorize(Roles = "super_admin,admin")]
+        [Authorize("FeedbackCategories.Edit")]
         public async Task<IActionResult> UpdateCategory(int id, [FromBody] CreateFeedbackCategoryDto dto)
         {
             var existing = await _feedbackService.GetCategoryByIdAsync(id);
@@ -61,7 +62,7 @@ namespace DellyBellyAPI.Controllers
         }
 
         [HttpDelete("categories/{id}")]
-        //[Authorize(Roles = "super_admin,admin")]
+        [Authorize(Access.Administration)]
         public async Task<IActionResult> DeleteCategory(int id)
         {
             var result = await _feedbackService.DeleteCategoryAsync(id);
@@ -72,15 +73,27 @@ namespace DellyBellyAPI.Controllers
         // --- Feedbacks ---
 
         [HttpGet]
-        //[Authorize(Roles = "super_admin,admin")]
+        [AllowAnonymous]
         public async Task<IActionResult> GetAllFeedbacks([FromQuery] bool? approvedOnly = null)
         {
-            var feedbacks = await _feedbackService.GetAllFeedbacksAsync(approvedOnly);
-            return Ok(feedbacks);
+            return await ListFeedback(true);
+        }
+
+        [HttpGet("internal")]
+        [Authorize("Feedback.View")]
+        public Task<IActionResult> Internal() => ListFeedback(null);
+
+        private async Task<IActionResult> ListFeedback(bool? approved)
+        {
+            var feedbacks = await _feedbackService.GetAllFeedbacksAsync(approved);
+            return Ok(feedbacks.Select(f => new {
+                f.Id, f.Comment, f.Subject, f.Rating, f.IsApproved, f.SubmittedAt, f.CategoryId,
+                user = new { fullName = f.User?.FullName }, category = new { name = f.Category?.Name }
+            }));
         }
 
         [HttpPost]
-        [Authorize]
+        [Authorize(Access.Customer)]
         public async Task<IActionResult> SubmitFeedback([FromBody] CreateFeedbackDto dto)
         {
             var userIdStr = User.FindFirstValue(ClaimTypes.NameIdentifier);
@@ -104,7 +117,7 @@ namespace DellyBellyAPI.Controllers
         }
 
         [HttpPatch("{id}/approve")]
-        //[Authorize(Roles = "super_admin,admin")]
+        [Authorize("Feedback.Approve")]
         public async Task<IActionResult> ApproveFeedback(int id)
         {
             var result = await _feedbackService.ApproveFeedbackAsync(id);
@@ -113,7 +126,7 @@ namespace DellyBellyAPI.Controllers
         }
 
         [HttpDelete("{id}")]
-        //[Authorize(Roles = "super_admin,admin")]
+        [Authorize(Access.Administration)]
         public async Task<IActionResult> DeleteFeedback(int id)
         {
             var result = await _feedbackService.DeleteFeedbackAsync(id);

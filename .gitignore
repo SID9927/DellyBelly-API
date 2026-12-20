@@ -34,3 +34,7 @@ API_Specification.md
 EF_MIGRATIONS_CHEATSHEET.md
 *.sql
 appsettings.Staging.json
+
+# Reviewed proposals only, never auto-applied
+!PermissionReview/Deploy.sql
+!PermissionReview/Rollback.sql
