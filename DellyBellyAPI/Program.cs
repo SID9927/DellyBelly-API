@@ -14,8 +14,16 @@ builder.Logging.AddFilter("Microsoft.AspNetCore.Hosting.Diagnostics", LogLevel.W
 builder.Logging.AddFilter("Microsoft.AspNetCore.HttpLogging", LogLevel.None);
 
 // ── Database ─────────────────────────────────────────────────────────────────
+var connection = RuntimeDatabase.Validate(builder.Environment.EnvironmentName,
+    builder.Configuration.GetConnectionString("DefaultConnection"));
+if (!builder.Environment.IsDevelopment() || builder.Configuration["Mailbox:Directory"] != null)
+{
+    var directory = MailboxDirectory.Validate(builder.Configuration["Mailbox:Directory"],
+        builder.Environment.ContentRootPath, builder.Environment.WebRootPath);
+    builder.Configuration.AddInMemoryCollection(new Dictionary<string, string?> { ["Mailbox:Directory"] = directory });
+}
 builder.Services.AddDbContext<ApplicationDbContext>(options =>
-    options.UseSqlServer(builder.Configuration.GetConnectionString("DefaultConnection"),
+    options.UseSqlServer(connection,
         sqlServerOptionsAction: sqlOptions =>
         {
             sqlOptions.EnableRetryOnFailure(

@@ -34,7 +34,6 @@ public static class AuthSetup
 
         builder.Services.AddAuthorization(Access.Configure);
         builder.Services.AddSingleton(new PermissionMode(builder.Configuration.GetValue<bool>("Permissions:Enabled")));
-        builder.Services.AddHostedService<PermissionLifecycle>();
         builder.Services.AddScoped<IGrantStore, SqlGrantStore>();
         builder.Services.AddScoped<PermissionManager>();
         builder.Services.AddSingleton<PermissionChanges>();

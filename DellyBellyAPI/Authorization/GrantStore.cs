@@ -37,7 +37,7 @@ public sealed class SqlGrantStore(ApplicationDbContext db, PermissionMode mode) 
 
     public async Task<GrantSnapshot> Read(int target)
     {
-        if (!Enabled) return new(0, []);
+        // Account maintenance needs stored grants even while authorization ignores them.
         var rows = await db.Database.SqlQuery<GrantRow>($"""
             SELECT h.Revision, p.Code
             FROM (SELECT COALESCE(MAX(Id),0) Revision FROM dbo.PermissionHistory WHERE TargetId={target}) h
@@ -57,7 +57,7 @@ public sealed class SqlGrantStore(ApplicationDbContext db, PermissionMode mode) 
 
     public async Task Change(int actor, int target, string? code, string action)
     {
-        if (!Enabled || db.Database.CurrentTransaction == null) throw new InvalidOperationException();
+        if ((!Enabled && action != "Revoke" && action != "Reset") || db.Database.CurrentTransaction == null) throw new InvalidOperationException();
         await db.Database.ExecuteSqlInterpolatedAsync($"""
             DECLARE @permission smallint = (SELECT Id FROM dbo.PermissionDefinition WHERE Code={code ?? string.Empty});
             IF @permission IS NULL AND {action} <> 'Reset' THROW 51000, 'Unknown permission', 1;

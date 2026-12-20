@@ -19,7 +19,7 @@ internal static class SqlQa
         Console.WriteLine("PASS " + message);
     }
 
-    public static async Task Run()
+    public static async Task Run(bool runtimeOnly = false)
     {
         // There is deliberately no argument, environment or configuration for a server or database.
         var name = "DellyQA" + Guid.NewGuid().ToString("N")[..15];
@@ -40,7 +40,7 @@ internal static class SqlQa
                 await master.OpenAsync();
                 await Exec(master, $"CREATE DATABASE [{name}]");
                 server.InitialCatalog = name;
-                try { await Test(server.ConnectionString); }
+                try { await Test(server.ConnectionString, runtimeOnly); }
                 finally { await Exec(master, $"DROP DATABASE [{name}]"); }
             }
         }
@@ -60,11 +60,11 @@ internal static class SqlQa
         throw new Exception("FAIL accepted " + label);
     }
 
-    private static async Task Test(string connection)
+    private static async Task Test(string connection, bool runtimeOnly)
     {
         var scripts = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "../../../../PermissionReview"));
-        var deploy = File.ReadAllText(Path.Combine(scripts, "Deploy.sql"));
-        var rollback = File.ReadAllText(Path.Combine(scripts, "Rollback.sql"));
+        var deploy = runtimeOnly ? "" : File.ReadAllText(Path.Combine(scripts, "Deploy.sql"));
+        var rollback = runtimeOnly ? "" : File.ReadAllText(Path.Combine(scripts, "Rollback.sql"));
         await using var owner = new SqlConnection(connection);
         await owner.OpenAsync();
         await Exec(owner, """
@@ -75,7 +75,7 @@ internal static class SqlQa
             EXEC sys.sp_set_session_context N'DellyRuntimeUser',N'RuntimeQa';
             EXEC sys.sp_set_session_context N'DellyWritersStopped',1;
             """);
-        await Reject(() => Exec(owner, deploy), "missing AdminUsers rejected", 51005);
+        if (!runtimeOnly) await Reject(() => Exec(owner, deploy), "missing AdminUsers rejected", 51005);
         await Exec(owner, """
             CREATE TABLE dbo.Customers(Id int PRIMARY KEY, Email nvarchar(200), IsEmailVerified bit);
             INSERT dbo.Customers VALUES(1,'customer@example.invalid',1);
@@ -90,9 +90,33 @@ internal static class SqlQa
                 ('One','staff@example.invalid','staff'),('Two','manager@example.invalid','manager'),
                 ('Three','admin@example.invalid','admin'),('Four','super_admin@example.invalid','super_admin');
             """);
-        await Exec(owner, deploy);
+        if (runtimeOnly)
+        {
+            // Minimal, independent synthetic fixture. No deployment scripts or broad runtime roles.
+            await Exec(owner, """
+                ALTER ROLE db_datareader DROP MEMBER RuntimeQa;
+                ALTER ROLE db_datawriter DROP MEMBER RuntimeQa;
+                CREATE TABLE dbo.PermissionDefinition(Id smallint IDENTITY PRIMARY KEY, Code varchar(80) UNIQUE);
+                CREATE TABLE dbo.AdminPermission(AdminUserId int, PermissionId smallint, GrantedBy int,
+                    GrantedUtc datetime2 DEFAULT SYSUTCDATETIME(), PRIMARY KEY(AdminUserId,PermissionId));
+                CREATE TABLE dbo.PermissionHistory(Id bigint IDENTITY PRIMARY KEY, ActorId int, TargetId int,
+                    PermissionId smallint, Action varchar(8), ChangedUtc datetime2 DEFAULT SYSUTCDATETIME());
+                GRANT SELECT ON dbo.Customers TO RuntimeQa;
+                GRANT SELECT,UPDATE ON dbo.AdminUsers TO RuntimeQa;
+                GRANT SELECT ON dbo.PermissionDefinition TO RuntimeQa;
+                GRANT SELECT,INSERT,DELETE ON dbo.AdminPermission TO RuntimeQa;
+                GRANT SELECT,INSERT ON dbo.PermissionHistory TO RuntimeQa;
+                """);
+            foreach (var code in Permissions.All)
+            {
+                using var insert = new SqlCommand("INSERT dbo.PermissionDefinition(Code) VALUES(@code)",owner);
+                insert.Parameters.AddWithValue("@code",code);
+                await insert.ExecuteNonQueryAsync();
+            }
+        }
+        else await Exec(owner, deploy);
         Check((int)(await Exec(owner,"SELECT COUNT(*) FROM dbo.PermissionDefinition"))! == 17,"deploy and catalogue");
-        await Reject(() => Exec(owner,deploy),"duplicate deployment",51004);
+        if (!runtimeOnly) await Reject(() => Exec(owner,deploy),"duplicate deployment",51004);
         async Task<ApplicationDbContext> Open()
         {
             var ctx = new ApplicationDbContext(new DbContextOptionsBuilder<ApplicationDbContext>()
@@ -151,9 +175,8 @@ internal static class SqlQa
         await Exec(owner,"ALTER TABLE dbo.PermissionHistory DROP CONSTRAINT QA_Fail");
         Check(await Save(history[0].Id,["Gallery.View"])==204,"regrant");
         Check((await disabled.Authenticate(db,1,"staff","staff@example.invalid",default))?.Length==0,"disabled role-only");
-        await db.Database.CreateExecutionStrategy().ExecuteAsync(()=>PermissionLifecycle.Invalidate(db,default));
-        Check((await store.Authenticate(db,1,"staff","staff@example.invalid",default))?.Length==0,"reactivation cannot restore grants");
-        var users = new AdminUsersController(db,new FakeMail(),new PermissionManager(db,store))
+        Check((await store.Authenticate(db,1,"staff","staff@example.invalid",default))?.Single()=="Gallery.View","unchanged grants resume");
+        var users = new AdminUsersController(db,new FakeMail(),new PermissionManager(db,disabled))
         {
             ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext {
                 User = super, RequestServices = new ServiceCollection().AddSingleton<PermissionChanges>().BuildServiceProvider() } }
@@ -170,6 +193,7 @@ internal static class SqlQa
         await Task.WhenAll(raceSave,change);
         Check(change.Result is OkObjectResult && raceSave.Result is 204 or 409 &&
             (await store.Read(1)).Extras.Length==0 && await Save(revision,[])==409,"role-change race and stale grants");
+        if (runtimeOnly) return;
         await Plans(owner);
         var before = (int)(await Exec(owner,"SELECT COUNT(*) FROM dbo.PermissionHistory"))!;
         var archive = (string)(await Exec(owner,rollback))!;

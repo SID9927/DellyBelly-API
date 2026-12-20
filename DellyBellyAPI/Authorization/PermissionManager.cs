@@ -12,6 +12,7 @@ public sealed class PermissionManager(ApplicationDbContext db, IGrantStore store
 {
     public async Task<PermissionPanel?> Read(ClaimsPrincipal actor, int id)
     {
+        if (!store.Enabled) return null;
         var role = await db.AdminUsers.Where(u => u.Id == id).Select(u => u.Role).SingleOrDefaultAsync();
         if (role == null || id == actor.Subject() ||
             !Permissions.MayManage(actor.FindFirstValue(ClaimTypes.Role), role)) return null;
@@ -59,7 +60,7 @@ public sealed class PermissionManager(ApplicationDbContext db, IGrantStore store
     // Role or mailbox changes must never transfer permissions to a different identity.
     public async Task Clear(int actor, int id)
     {
-        if (!store.Enabled) return;
+        // Identity changes must invalidate suspended grants too.
         foreach (var key in (await store.Read(id)).Extras)
             await store.Change(actor, id, key, "Revoke");
         await store.Change(actor, id, null, "Reset");

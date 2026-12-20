@@ -21,6 +21,11 @@ if (args is ["--otp-restart", var folder, var operation])
     if (result != (operation != "replay")) throw new Exception("Unexpected OTP restart result");
     return;
 }
+if (args is ["--runtime-qa"])
+{
+    await SqlQa.Run(runtimeOnly: true);
+    return;
+}
 if (args.Contains("--sql-qa"))
 {
     await SqlQa.Run();
@@ -107,6 +112,46 @@ var db = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
 using var http = new HttpClient(new HttpClientHandler { UseProxy = false, AllowAutoRedirect = false })
     { BaseAddress = new Uri(app.Urls.Single() + "/api/") };
 var checks = 0;
+var home = Directory.CreateTempSubdirectory("DellySite");
+var site = home.CreateSubdirectory("wwwroot").FullName;
+var mailbox = home.CreateSubdirectory("Mailbox").FullName;
+var publicFiles = home.CreateSubdirectory("public").FullName;
+string Resolve(string? value) => MailboxDirectory.Validate(value, site, publicFiles);
+Check(Resolve("../Mailbox") == mailbox, "sibling relative to content root");
+Check(Resolve(mailbox) == mailbox, "absolute mailbox");
+Check(Directory.Exists(Path.Combine(mailbox, "keys")) && !Directory.EnumerateFiles(mailbox, "*", SearchOption.AllDirectories).Any(),
+    "private keys directory and probe cleanup");
+foreach (var invalid in new[] { null, "", "../private", "Mailbox", "../Mailbox/../Mailbox",
+    site, Directory.CreateDirectory(Path.Combine(site, "Mailbox")).FullName, publicFiles,
+    Path.Combine(home.FullName, "missing") })
+{
+    bool rejected = false;
+    try { Resolve(invalid); }
+    catch (InvalidOperationException) { rejected = true; }
+    Check(rejected, "reject unsafe or missing mailbox");
+}
+Console.WriteLine("PASS mailbox paths and storage probes");
+var synthetic = new Microsoft.Data.SqlClient.SqlConnectionStringBuilder {
+    DataSource="db42454.public.databaseasp.net", InitialCatalog="db42454", UserID="db42454_siddharth",
+    Password=Convert.ToHexString(RandomNumberGenerator.GetBytes(32)), Encrypt=true };
+bool Accepts(string env)
+{
+    try { RuntimeDatabase.Validate(env, synthetic.ConnectionString); return true; }
+    catch (InvalidOperationException) { return false; }
+}
+Check(Accepts("Staging") && !Accepts("Production"), "QA identity isolated");
+synthetic.DataSource="db52430.databaseasp.net";
+synthetic.InitialCatalog="db52430";
+synthetic.UserID="db52430_siddharth";
+Check(Accepts("Production") && !Accepts("Staging"), "production identity isolated");
+synthetic.TrustServerCertificate=true;
+Check(!Accepts("Production"), "reject unverified TLS");
+synthetic.TrustServerCertificate=false;
+synthetic.Encrypt=false;
+Check(!Accepts("Production"), "reject plaintext");
+synthetic.Encrypt=true;
+synthetic.UserID="db52430";
+Check(!Accepts("Production"), "reject legacy login");
 void Check(bool ok, string label)
 {
     if (!ok) throw new Exception("FAIL " + label);
@@ -188,7 +233,7 @@ var super = await Login("super_admin");
 var staff = await Login("staff");
 var manager = await Login("manager");
 var disabledStore = new SqlGrantStore(db, new PermissionMode(false));
-Check(!disabledStore.Enabled && (await disabledStore.Read(1)).Extras.Length == 0, "SQL feature off by default");
+Check(!disabledStore.Enabled, "SQL feature off by default");
 Check((await disabledStore.Authenticate(db, 1, "staff", Email("staff"), default))?.Length == 0,
     "existing roles work without a permissions schema");
 var startReads = store.AuthReads;
