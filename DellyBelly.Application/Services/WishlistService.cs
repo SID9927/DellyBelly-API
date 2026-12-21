@@ -40,44 +40,46 @@ namespace DellyBelly.Application.Services
             return wishlist;
         }
 
-        public async Task<bool> ToggleWishlistAsync(int userId, int productId)
-        {
-            var existing = await _context.Wishlists
-                .FirstOrDefaultAsync(w => w.UserId == userId && w.ProductId == productId);
+        public Task<bool> ToggleWishlistAsync(int userId, int productId)
+            => _context.ForCustomer(userId, async () =>
+            {
+                var existing = await _context.Wishlists
+                    .FirstOrDefaultAsync(w => w.UserId == userId && w.ProductId == productId);
 
-            if (existing != null)
-            {
-                _context.Wishlists.Remove(existing);
-                await _context.SaveChangesAsync();
-                return false; // Removed
-            }
-            else
-            {
-                var newItem = new Wishlist
+                if (existing != null)
                 {
-                    UserId = userId,
-                    ProductId = productId,
-                    AddedAt = DateTimeHelper.GetIndianTime()
-                };
-                _context.Wishlists.Add(newItem);
-                await _context.SaveChangesAsync();
-                return true; // Added
-            }
-        }
+                    _context.Wishlists.Remove(existing);
+                    await _context.SaveChangesAsync();
+                    return false; // Removed
+                }
+                else
+                {
+                    var newItem = new Wishlist
+                    {
+                        UserId = userId,
+                        ProductId = productId,
+                        AddedAt = DateTimeHelper.GetIndianTime()
+                    };
+                    _context.Wishlists.Add(newItem);
+                    await _context.SaveChangesAsync();
+                    return true; // Added
+                }
+            });
 
         public async Task<bool> IsInWishlistAsync(int userId, int productId)
         {
             return await _context.Wishlists.AnyAsync(w => w.UserId == userId && w.ProductId == productId);
         }
 
-        public async Task<bool> ClearWishlistAsync(int userId)
-        {
-            var items = _context.Wishlists.Where(w => w.UserId == userId);
-            if (!items.Any()) return false;
-            
-            _context.Wishlists.RemoveRange(items);
-            await _context.SaveChangesAsync();
-            return true;
-        }
+        public Task<bool> ClearWishlistAsync(int userId)
+            => _context.ForCustomer(userId, async () =>
+            {
+                var items = await _context.Wishlists.Where(w => w.UserId == userId).ToListAsync();
+                if (!items.Any()) return false;
+
+                _context.Wishlists.RemoveRange(items);
+                await _context.SaveChangesAsync();
+                return true;
+            });
     }
 }
