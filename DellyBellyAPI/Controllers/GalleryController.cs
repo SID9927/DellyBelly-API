@@ -44,7 +44,7 @@ namespace DellyBellyAPI.Controllers
                 fileName = g.FileName,
                 contentType = g.ContentType,
                 isActive = g.IsActive,
-                preview = internalView && !g.IsActive && previews!.TryGetValue(g.Id, out var data) ? $"data:{g.ContentType};base64,{Convert.ToBase64String(data)}" : null
+                preview = internalView && !g.IsActive && previews != null && previews.TryGetValue(g.Id, out var data) && data != null ? $"data:{g.ContentType};base64,{Convert.ToBase64String(data)}" : null
             });
             return Ok(result);
         }

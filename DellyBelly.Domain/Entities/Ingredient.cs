@@ -13,7 +13,7 @@ namespace DellyBelly.Domain.Entities
         public int Id { get; set; }
 
         /// <summary>Display name shown as a pill on the Product Details page.</summary>
-        public string Name { get; set; }
+        public required string Name { get; set; }
 
         /// <summary>
         /// When true, a "May contain allergens" warning is shown on the product page.
@@ -30,7 +30,7 @@ namespace DellyBelly.Domain.Entities
 
         /// <summary>The category this ingredient belongs to (e.g. "Cake" → Cocoa).</summary>
         public int CategoryId { get; set; }
-        public Category Category { get; set; }
+        public Category? Category { get; set; }
 
         /// <summary>Products that include this ingredient (many-to-many via join table).</summary>
         public ICollection<ProductIngredient>? ProductIngredients { get; set; }

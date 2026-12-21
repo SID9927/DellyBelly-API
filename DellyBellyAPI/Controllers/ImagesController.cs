@@ -44,7 +44,7 @@ namespace DellyBelly.API.Controllers
         public async Task<IActionResult> GetImage(int id)
         {
             var image = await _context.Images.FindAsync(id);
-            if (image == null || (image.ProductId == null && image.CategoryId == null)) return NotFound();
+            if (image?.Data == null || (image.ProductId == null && image.CategoryId == null)) return NotFound();
 
             return File(image.Data, image.ContentType, image.FileName);
         }

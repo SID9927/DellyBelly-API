@@ -1,23 +1,37 @@
+using System.ComponentModel.DataAnnotations;
+
 namespace DellyBellyAPI.DTOs
 {
     public class SiteSettingsDto
     {
-        public string StoreName { get; set; }
-        public string Tagline { get; set; }
-        public string Email { get; set; }
-        public string Phone { get; set; }
-        public string WhatsApp { get; set; }
-        public string Address { get; set; }
+        [Required(AllowEmptyStrings = true)]
+        public string? StoreName { get; set; }
+        [Required(AllowEmptyStrings = true)]
+        public string? Tagline { get; set; }
+        [Required(AllowEmptyStrings = true)]
+        public string? Email { get; set; }
+        [Required(AllowEmptyStrings = true)]
+        public string? Phone { get; set; }
+        [Required(AllowEmptyStrings = true)]
+        public string? WhatsApp { get; set; }
+        [Required(AllowEmptyStrings = true)]
+        public string? Address { get; set; }
         
         // Delivery Platforms
-        public string SwiggyUrl { get; set; }
-        public string ZomatoUrl { get; set; }
-        public string MagicPinUrl { get; set; }
+        [Required(AllowEmptyStrings = true)]
+        public string? SwiggyUrl { get; set; }
+        [Required(AllowEmptyStrings = true)]
+        public string? ZomatoUrl { get; set; }
+        [Required(AllowEmptyStrings = true)]
+        public string? MagicPinUrl { get; set; }
 
-        public string BusinessHoursJson { get; set; }
+        [Required(AllowEmptyStrings = true)]
+        public string? BusinessHoursJson { get; set; }
 
         public bool AnnouncementEnabled { get; set; }
-        public string AnnouncementText { get; set; }
-        public string AnnouncementVisibility { get; set; }
+        [Required(AllowEmptyStrings = true)]
+        public string? AnnouncementText { get; set; }
+        [Required(AllowEmptyStrings = true)]
+        public string? AnnouncementVisibility { get; set; }
     }
 }

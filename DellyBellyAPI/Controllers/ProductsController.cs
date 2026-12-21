@@ -61,14 +61,14 @@ namespace DellyBellyAPI.Controllers
                 {
                     p.Id, p.Name, p.Description, p.Price, p.Stock, p.IsAvailable, p.IsBestSeller,
                     p.IsRecommended, p.CategoryId,
-                    Category = new { p.Category.Id, p.Category.Name },
+                    Category = p.Category == null ? null : new { p.Category.Id, p.Category.Name },
                     Images = p.Images!.OrderBy(i => i.UploadedAt).ThenBy(i => i.Id)
                         .Select(i => new { i.Id, i.FileName, i.ContentType }).ToList(),
                     ProductIngredients = p.ProductIngredients!.OrderBy(link => link.IngredientId)
                         .Select(link => new
                         {
                             link.IngredientId,
-                            Ingredient = new { link.Ingredient.Id, link.Ingredient.Name,
+                            Ingredient = link.Ingredient == null ? null : new { link.Ingredient.Id, link.Ingredient.Name,
                                 link.Ingredient.IsAllergen, link.Ingredient.CategoryId }
                         }).ToList()
                 }).FirstOrDefaultAsync(HttpContext?.RequestAborted ?? default);
@@ -82,7 +82,7 @@ namespace DellyBellyAPI.Controllers
             var product = new Product
             {
                 Name = productDto.Name,
-                Description = productDto.Description,
+                Description = productDto.Description ?? string.Empty,
                 Price = productDto.Price,
                 Stock = productDto.Stock,
                 IsAvailable = productDto.IsAvailable,
@@ -109,7 +109,7 @@ namespace DellyBellyAPI.Controllers
                     .AsSplitQuery().SingleOrDefaultAsync(p => p.Id == id);
                 if (existingProduct == null) return NotFound();
                 existingProduct.Name = productDto.Name;
-                existingProduct.Description = productDto.Description;
+                existingProduct.Description = productDto.Description ?? string.Empty;
                 existingProduct.Price = productDto.Price;
                 existingProduct.Stock = productDto.Stock;
                 existingProduct.IsAvailable = productDto.IsAvailable;
@@ -189,7 +189,7 @@ namespace DellyBellyAPI.Controllers
                 .AsNoTracking()
                 .FirstOrDefaultAsync(i => i.Id == imageId && i.ProductId == id);
 
-            if (image == null) return NotFound();
+            if (image?.Data == null) return NotFound();
 
             return File(image.Data, image.ContentType, image.FileName);
         }

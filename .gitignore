@@ -41,4 +41,6 @@ appsettings.Staging.json
 !Database/Phase3/01_QA_Assessment.sql
 !Database/Phase3/02_Conditional_Uniqueness.sql
 !Database/Phase3/03_Rollback.sql
+!Database/Phase3/04_Production_Preflight.sql
+/Database/Phase3/PROD_Actual_Schema.sql
 /Database/Phase3/QA_Actual_Schema.sql

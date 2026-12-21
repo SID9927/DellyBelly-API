@@ -73,8 +73,8 @@ namespace DellyBelly.Application.Services
                 {
                     Id = f.Id, Subject = f.Subject, Comment = f.Comment, Rating = f.Rating,
                     IsApproved = f.IsApproved, SubmittedAt = f.SubmittedAt, CategoryId = f.CategoryId,
-                    User = f.User == null ? null : new Customer { FullName = f.User.FullName },
-                    Category = f.Category == null ? null : new FeedbackCategory { Name = f.Category.Name }
+                    User = f.User == null ? null : new Customer { FullName = f.User.FullName, Email = "", PhoneNumber = "", Address = "" },
+                    Category = f.Category == null ? null : new FeedbackCategory { Name = f.Category.Name, Description = "" }
                 }).ToListAsync();
         }
 

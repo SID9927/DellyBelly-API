@@ -41,12 +41,13 @@ if (args.Contains("--sql-qa"))
     await SqlQa.Run();
     return;
 }
+await ImageRegression.Run();
 var shared = Directory.CreateTempSubdirectory("DellyOtpRestart").FullName;
 foreach (var step in new[] { "issue", "consume", "replay" })
 {
     var start = new System.Diagnostics.ProcessStartInfo(Environment.ProcessPath!) { UseShellExecute=false };
     if (Path.GetFileNameWithoutExtension(Environment.ProcessPath) == "dotnet")
-        start.ArgumentList.Add(typeof(Program).Assembly.Location);
+        start.ArgumentList.Add(typeof(FakeMail).Assembly.Location);
     start.ArgumentList.Add("--otp-restart");
     start.ArgumentList.Add(shared);
     start.ArgumentList.Add(step);
@@ -222,9 +223,10 @@ if (qaDist != null)
 }
 // A second application service provider shares only the test database and signing configuration.
 // No shared memory cache, HTTP clients, accounts or email provider from a real environment.
-ServiceProvider NewInstance()
+IHost NewInstance()
 {
-    var services = new ServiceCollection();
+    var host = Host.CreateEmptyApplicationBuilder(new HostApplicationBuilderSettings());
+    var services = host.Services;
     services.AddSingleton<IConfiguration>(b.Configuration);
     services.AddMemoryCache();
     services.AddSingleton<MailboxChallenges>();
@@ -233,7 +235,7 @@ ServiceProvider NewInstance()
     services.AddDbContext<ApplicationDbContext>(o => o.UseInMemoryDatabase("local", dataRoot));
     services.AddTransient<DellyBellyAPI.Controllers.CustomerAuthController>();
     services.AddTransient<DellyBellyAPI.Controllers.AuthController>();
-    return services.BuildServiceProvider();
+    return host.Build();
 }
 
 var store = (TestGrantStore)scope.ServiceProvider.GetRequiredService<IGrantStore>();
@@ -261,7 +263,7 @@ Check(!employee.IsEmailVerified && employee.OTP != null, "pending verification")
 await Call("POST", "auth/login", 401, null, new { hire.email, password });
 using (var instance = NewInstance())
 {
-    var verification = await instance.GetRequiredService<DellyBellyAPI.Controllers.AuthController>()
+    var verification = await instance.Services.GetRequiredService<DellyBellyAPI.Controllers.AuthController>()
         .VerifyOtp(new(hire.email, employee.OTP!));
     Check(verification is Microsoft.AspNetCore.Mvc.OkObjectResult, "admin OTP on second instance");
 }
@@ -367,7 +369,7 @@ await Call("POST","customer-auth/login",401,null,new { signup.email, password })
 var ordinary = await db.Customers.AsNoTracking().SingleAsync(x => x.Email == signup.email);
 using (var restarted = NewInstance())
 {
-    var verification = await restarted.GetRequiredService<DellyBellyAPI.Controllers.CustomerAuthController>()
+    var verification = await restarted.Services.GetRequiredService<DellyBellyAPI.Controllers.CustomerAuthController>()
         .VerifyOtp(new(signup.email, ordinary.OTP!));
     Check(verification is Microsoft.AspNetCore.Mvc.OkObjectResult, "customer OTP after service restart");
 }
@@ -388,7 +390,7 @@ Check(mail.Welcomed && mail.Code.Length == 6, "welcome and mailbox check");
 var confirmation = new { credential = "external", otp = mail.Code };
 using (var other = NewInstance())
 {
-    var check = await other.GetRequiredService<DellyBellyAPI.Controllers.CustomerAuthController>()
+    var check = await other.Services.GetRequiredService<DellyBellyAPI.Controllers.CustomerAuthController>()
         .GoogleLogin(new("external", mail.Code));
     Check(check is Microsoft.AspNetCore.Mvc.OkObjectResult, "Google mailbox proof accepted by fresh provider");
 }
