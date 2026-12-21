@@ -50,7 +50,7 @@ internal static class Phase3
         await db.Database.EnsureCreatedAsync();
 
         db.Categories.Add(new Category { Name="Cakes", Description="Fixture" });
-        db.Customers.Add(new Customer { FullName="Fixture", Email="qa@example.invalid", Address="", PhoneNumber="" });
+        db.Customers.Add(new Customer { FullName="Fixture", Email="qa@example.invalid", IsEmailVerified=true, Address="", PhoneNumber="" });
         await db.SaveChangesAsync();
         for (int i=1; i<=8; i++) db.Ingredients.Add(new Ingredient { Name="Ingredient "+i, CategoryId=1 });
         await db.SaveChangesAsync();
@@ -181,6 +181,63 @@ internal static class Phase3
             await using var ctx=new ApplicationDbContext(options);
             return await run(ctx);
         }
+        // Compare the previous two write paths on this same open, synthetic connection.
+        await Execute("INSERT dbo.Wishlists(UserId,ProductId,AddedAt) SELECT 1,Id,GETDATE() FROM dbo.Products WHERE Id>10");
+        var reads=0; var cpu=0; var elapsed=0; var samples=0;
+        sql.InfoMessage+=(_,args)=>{
+            foreach(SqlError error in args.Errors)
+            {
+                foreach(Match m in Regex.Matches(error.Message,@"logical reads (\d+)")) { reads+=int.Parse(m.Groups[1].Value); samples++; }
+                foreach(Match m in Regex.Matches(error.Message,@"CPU time = (\d+) ms,  elapsed time = (\d+) ms"))
+                { cpu+=int.Parse(m.Groups[1].Value); elapsed+=int.Parse(m.Groups[2].Value); }
+            }
+        };
+        await Execute("SET STATISTICS IO ON; SET STATISTICS TIME ON;");
+        foreach(var mode in new[]{"phase2","phase3","desired"})
+        {
+            var durations=new List<double>();
+            var trips=new List<long>();
+            int sqlReads=0, sqlCpu=0, sqlTime=0;
+            for(var i=0;i<22;i++)
+            {
+                db.ChangeTracker.Clear();
+                async Task<bool> Previous()
+                {
+                    var row=await db.Wishlists.FirstOrDefaultAsync(x=>x.UserId==1 && x.ProductId==1);
+                    if(row==null) db.Wishlists.Add(new Wishlist { UserId=1,ProductId=1,AddedAt=DateTime.UtcNow });
+                    else db.Wishlists.Remove(row);
+                    await db.SaveChangesAsync();
+                    return row==null;
+                }
+                var svc=new WishlistService(db);
+                reads=cpu=elapsed=samples=0;
+                sql.ResetStatistics();
+                var clock=Stopwatch.StartNew();
+                var added=mode switch {
+                    "phase2"=>await Previous(),
+                    "phase3"=>await db.ForCustomer(1,Previous),
+                    _=>await svc.ToggleWishlistAsync(1,1,i%2==0)
+                };
+                var body=JsonSerializer.SerializeToUtf8Bytes(new {isAdded=added});
+                clock.Stop();
+                if(added!=(i%2==0)) throw new Exception("FAIL membership");
+                if(i==0) Console.WriteLine($"WISH {mode} firstMs={clock.Elapsed.TotalMilliseconds:F2} bytes={body.Length}");
+                if(i>=2)
+                {
+                    durations.Add(clock.Elapsed.TotalMilliseconds);
+                    trips.Add((long)sql.RetrieveStatistics()["ServerRoundtrips"]!);
+                    sqlReads+=reads;sqlCpu+=cpu;sqlTime+=elapsed;
+                }
+            }
+            Console.WriteLine($"WISH {mode} medianMs={durations.Order().ElementAt(10):F2} avgTrips={trips.Average()} reads20={sqlReads} cpu20={sqlCpu} elapsed20={sqlTime} samples={samples}");
+        }
+        await Execute("SET STATISTICS IO OFF; SET STATISTICS TIME OFF;");
+        await WishlistHttp.Run(connection);
+        await Execute("DELETE dbo.Wishlists WHERE ProductId>10");
+        var repeated=await Task.WhenAll(Enumerable.Range(0,8).Select(i=>With(ctx=>new WishlistService(ctx).ToggleWishlistAsync(1,1+i%2,true))));
+        Check(repeated.All(x=>x) && await db.Wishlists.CountAsync()==2,"wishlist duplicate and parallel desired writes");
+        await With(ctx=>new WishlistService(ctx).ClearWishlistAsync(1));
+        Check(!await db.Wishlists.AnyAsync(),"wishlist clear");
         var toggles=await Task.WhenAll(Enumerable.Range(0,4).Select(_=>With(ctx=>new WishlistService(ctx).ToggleWishlistAsync(1,1))));
         Check(toggles.Count(x=>x)==2 && !await db.Wishlists.AnyAsync(),"concurrent wishlist toggles");
         CustomerAddressController Addresses(ApplicationDbContext ctx) => new(ctx) {
