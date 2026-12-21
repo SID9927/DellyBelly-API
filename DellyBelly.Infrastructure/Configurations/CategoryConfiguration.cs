@@ -25,7 +25,7 @@ namespace DellyBelly.Infrastructure.Configurations
             builder.HasOne(c => c.Image)
                    .WithOne(i => i.Category)
                    .HasForeignKey<ImageEntity>(i => i.CategoryId)
-                   .OnDelete(DeleteBehavior.Cascade);
+                   .OnDelete(DeleteBehavior.ClientCascade);
         }
     }
 }

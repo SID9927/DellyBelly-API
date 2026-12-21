@@ -19,7 +19,12 @@ namespace DellyBelly.Application.Services
 
         public async Task<IEnumerable<Customer>> GetAllAsync()
         {
-            return await _context.Customers.ToListAsync();
+            return await _context.Customers.AsNoTracking().Select(c => new Customer
+            {
+                Id = c.Id, FullName = c.FullName, Email = c.Email, PhoneNumber = c.PhoneNumber,
+                Address = c.Address, TotalSpent = c.TotalSpent, Gender = c.Gender, DateOfBirth = c.DateOfBirth,
+                CreatedAt = c.CreatedAt, UpdatedAt = c.UpdatedAt, UpdatedBy = c.UpdatedBy
+            }).ToListAsync();
         }
 
         public async Task<Customer?> GetByIdAsync(int id)

@@ -113,7 +113,7 @@ namespace DellyBelly.Application.Services
         /// The heavy Data column is never fetched from the database.
         /// Frontend constructs image URLs as /api/products/{id}/photo/{imageId}.
         /// </summary>
-        private async Task AttachImageMetaAsync(IEnumerable<Product> products)
+        private async Task AttachImageMetaAsync(IEnumerable<Product> products, CancellationToken cancel = default)
         {
             var productList = products.ToList();
             if (!productList.Any()) return;
@@ -125,7 +125,7 @@ namespace DellyBelly.Application.Services
                 .AsNoTracking()
                 .Where(i => i.ProductId.HasValue && ids.Contains(i.ProductId.Value))
                 .Select(i => new { i.Id, i.ProductId, i.ContentType, i.FileName, i.UploadedAt })
-                .ToListAsync();
+                .ToListAsync(cancel);
 
             var lookup = metas.ToLookup(i => i.ProductId);
 
@@ -152,7 +152,7 @@ namespace DellyBelly.Application.Services
             string? search = null,
             string? sortBy = null,
             decimal? minPrice = null,
-            decimal? maxPrice = null)
+            decimal? maxPrice = null, bool menu = false, bool exactCategory = false, CancellationToken cancel = default)
         {
             // Clamp values to safe minimums
             page = Math.Max(1, page);
@@ -162,16 +162,25 @@ namespace DellyBelly.Application.Services
             var query = _context.Products
                 .AsNoTracking()
                 .Include(p => p.Category)
-                .Where(p => p.IsAvailable)
-                .AsQueryable();
+                .Where(p => menu || p.IsAvailable);
 
             // Category filter (case-insensitive match on name)
-            if (!string.IsNullOrWhiteSpace(category) && category.ToLower() != "all")
+            if (menu && exactCategory && category != null)
+                query = _context.Database.IsSqlServer()
+                    ? query.Where(p => EF.Functions.Collate(p.Category.Name, "Latin1_General_100_BIN2") == category)
+                    : query.Where(p => p.Category.Name == category);
+            else if (!string.IsNullOrWhiteSpace(category) && (menu ? category != "all" : category.ToLower() != "all"))
                 query = query.Where(p => p.Category != null &&
                     p.Category.Name.ToLower() == category.ToLower());
 
             // Search filter
-            if (!string.IsNullOrWhiteSpace(search))
+            if (menu && !string.IsNullOrEmpty(search))
+            {
+                var needle = search.ToLowerInvariant();
+                query = query.Where(p => p.Name.ToLower().Contains(needle) ||
+                    (p.Description != null && p.Description.ToLower().Contains(needle)));
+            }
+            else if (!string.IsNullOrWhiteSpace(search))
                 query = query.Where(p => p.Name.Contains(search) ||
                     (p.Description != null && p.Description.Contains(search)));
 
@@ -184,21 +193,23 @@ namespace DellyBelly.Application.Services
             // Sorting
             query = sortBy switch
             {
-                "low-high"  => query.OrderBy(p => p.Price),
-                "high-low"  => query.OrderByDescending(p => p.Price),
-                _           => query.OrderBy(p => p.Name)
+                "low-high"  => query.OrderBy(p => p.Price).ThenBy(p => p.Id),
+                "high-low"  => query.OrderByDescending(p => p.Price).ThenBy(p => p.Id),
+                _ when menu => query.OrderBy(p => p.Id),
+                _           => query.OrderBy(p => p.Name).ThenBy(p => p.Id)
             };
 
             // Get total BEFORE pagination (single COUNT query)
-            var totalCount = await query.CountAsync();
+            var totalCount = await query.CountAsync(cancel);
 
             // Apply pagination
-            var items = await query
-                .Skip((page - 1) * pageSize)
+            var offset = (long)(page - 1) * pageSize;
+            var items = offset >= totalCount ? new List<Product>() : await query
+                .Skip((int)offset)
                 .Take(pageSize)
-                .ToListAsync();
+                .ToListAsync(cancel);
 
-            await AttachImageMetaAsync(items);
+            await AttachImageMetaAsync(items, cancel);
 
             return new PagedResult<Product>
             {

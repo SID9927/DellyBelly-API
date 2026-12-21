@@ -19,7 +19,7 @@ internal static class SqlQa
         Console.WriteLine("PASS " + message);
     }
 
-    public static async Task Run(bool runtimeOnly = false)
+    public static async Task Run(bool runtimeOnly = false, bool phase3 = false)
     {
         // There is deliberately no argument, environment or configuration for a server or database.
         var name = "DellyQA" + Guid.NewGuid().ToString("N")[..15];
@@ -40,7 +40,11 @@ internal static class SqlQa
                 await master.OpenAsync();
                 await Exec(master, $"CREATE DATABASE [{name}]");
                 server.InitialCatalog = name;
-                try { await Test(server.ConnectionString, runtimeOnly); }
+                try
+                {
+                    if (phase3) await Phase3.Run(server.ConnectionString);
+                    else await Test(server.ConnectionString, runtimeOnly);
+                }
                 finally { await Exec(master, $"DROP DATABASE [{name}]"); }
             }
         }

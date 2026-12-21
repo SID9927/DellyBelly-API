@@ -43,9 +43,12 @@ namespace DellyBellyAPI.Controllers
             [FromQuery] string? search = null,
             [FromQuery] string? sortBy = null,
             [FromQuery] decimal? minPrice = null,
-            [FromQuery] decimal? maxPrice = null)
+            [FromQuery] decimal? maxPrice = null,
+            [FromQuery] bool menu = false,
+            [FromQuery] bool exactCategory = false)
         {
-            var result = await _productService.GetPagedAsync(page, pageSize, category, search, sortBy, minPrice, maxPrice);
+            var result = await _productService.GetPagedAsync(page, pageSize, category, search, sortBy, minPrice, maxPrice,
+                menu, exactCategory, HttpContext?.RequestAborted ?? default);
             return Ok(result);
         }
 
@@ -53,46 +56,23 @@ namespace DellyBellyAPI.Controllers
         [AllowAnonymous]
         public async Task<IActionResult> GetById(int id)
         {
-            var product = await _productService.GetByIdAsync(id);
-            if (product == null) return NotFound();
-
-            // Project into a flat shape — avoids IgnoreCycles silently dropping nested
-            // navigation properties (Product ↔ ProductIngredient ↔ Ingredient cycle)
-            return Ok(new
-            {
-                product.Id,
-                product.Name,
-                product.Description,
-                product.Price,
-                product.Stock,
-                product.IsAvailable,
-                product.IsBestSeller,
-                product.IsRecommended,
-                product.CategoryId,
-                Category = product.Category == null ? null : new
+            var detail = await _context.Products.AsNoTracking().Where(p => p.Id == id)
+                .Select(p => new
                 {
-                    product.Category.Id,
-                    product.Category.Name,
-                },
-                Images = product.Images?.Select(img => new
-                {
-                    img.Id,
-                    img.FileName,
-                    img.ContentType,
-                }) ?? Enumerable.Empty<object>(),
-                // Flat ingredient projection — no back-references, no cycles
-                ProductIngredients = product.ProductIngredients?.Select(pi => new
-                {
-                    pi.IngredientId,
-                    Ingredient = pi.Ingredient == null ? null : new
-                    {
-                        pi.Ingredient.Id,
-                        pi.Ingredient.Name,
-                        pi.Ingredient.IsAllergen,
-                        pi.Ingredient.CategoryId,
-                    }
-                }) ?? Enumerable.Empty<object>(),
-            });
+                    p.Id, p.Name, p.Description, p.Price, p.Stock, p.IsAvailable, p.IsBestSeller,
+                    p.IsRecommended, p.CategoryId,
+                    Category = new { p.Category.Id, p.Category.Name },
+                    Images = p.Images!.OrderBy(i => i.UploadedAt).ThenBy(i => i.Id)
+                        .Select(i => new { i.Id, i.FileName, i.ContentType }).ToList(),
+                    ProductIngredients = p.ProductIngredients!.OrderBy(link => link.IngredientId)
+                        .Select(link => new
+                        {
+                            link.IngredientId,
+                            Ingredient = new { link.Ingredient.Id, link.Ingredient.Name,
+                                link.Ingredient.IsAllergen, link.Ingredient.CategoryId }
+                        }).ToList()
+                }).FirstOrDefaultAsync(HttpContext?.RequestAborted ?? default);
+            return detail == null ? NotFound() : Ok(detail);
         }
 
         [HttpPost]
@@ -111,22 +91,10 @@ namespace DellyBellyAPI.Controllers
                 CategoryId = productDto.CategoryId
             };
 
+            if (productDto.IngredientIds?.Count > 0)
+                product.ProductIngredients = productDto.IngredientIds.Distinct()
+                    .Select(key => new ProductIngredient { IngredientId = key }).ToList();
             var created = await _productService.CreateAsync(product);
-
-            // Save ingredient links if any were selected
-            if (productDto.IngredientIds?.Any() == true)
-            {
-                var links = productDto.IngredientIds
-                    .Distinct()
-                    .Select(ingredientId => new ProductIngredient
-                    {
-                        ProductId = created.Id,
-                        IngredientId = ingredientId
-                    });
-                _context.ProductIngredients.AddRange(links);
-                await _context.SaveChangesAsync();
-            }
-
             return CreatedAtAction(nameof(GetById), new { id = created.Id }, created);
         }
 
@@ -134,39 +102,29 @@ namespace DellyBellyAPI.Controllers
         [Authorize("Products.Edit")]
         public async Task<IActionResult> Update(int id, [FromBody] DellyBellyAPI.DTOs.CreateProductDto productDto)
         {
-            var existingProduct = await _productService.GetByIdAsync(id);
-            if (existingProduct == null) return NotFound();
-
-            existingProduct.Name = productDto.Name;
-            existingProduct.Description = productDto.Description;
-            existingProduct.Price = productDto.Price;
-            existingProduct.Stock = productDto.Stock;
-            existingProduct.IsAvailable = productDto.IsAvailable;
-            existingProduct.IsBestSeller = productDto.IsBestSeller;
-            existingProduct.IsRecommended = productDto.IsRecommended;
-            existingProduct.CategoryId = productDto.CategoryId;
-            existingProduct.Category = null; // Clear navigation property so FK update takes precedence
-
-            var updated = await _productService.UpdateAsync(existingProduct);
-
-            // Sync ingredient links: delete old, insert new
-            var oldLinks = _context.ProductIngredients.Where(pi => pi.ProductId == id);
-            _context.ProductIngredients.RemoveRange(oldLinks);
-
-            if (productDto.IngredientIds?.Any() == true)
+            return await _context.ForProduct<IActionResult>(id, async () =>
             {
-                var newLinks = productDto.IngredientIds
-                    .Distinct()
-                    .Select(ingredientId => new ProductIngredient
-                    {
-                        ProductId = id,
-                        IngredientId = ingredientId
-                    });
-                _context.ProductIngredients.AddRange(newLinks);
-            }
+                var existingProduct = await _context.Products.Include(p => p.Images)
+                    .Include(p => p.ProductIngredients!).ThenInclude(link => link.Ingredient)
+                    .AsSplitQuery().SingleOrDefaultAsync(p => p.Id == id);
+                if (existingProduct == null) return NotFound();
+                existingProduct.Name = productDto.Name;
+                existingProduct.Description = productDto.Description;
+                existingProduct.Price = productDto.Price;
+                existingProduct.Stock = productDto.Stock;
+                existingProduct.IsAvailable = productDto.IsAvailable;
+                existingProduct.IsBestSeller = productDto.IsBestSeller;
+                existingProduct.IsRecommended = productDto.IsRecommended;
+                existingProduct.CategoryId = productDto.CategoryId;
 
-            await _context.SaveChangesAsync();
-            return Ok(updated);
+                var desired = (productDto.IngredientIds ?? []).ToHashSet();
+                var links = existingProduct.ProductIngredients!;
+                _context.ProductIngredients.RemoveRange(links.Where(link => !desired.Contains(link.IngredientId)).ToList());
+                foreach (var key in desired.Except(links.Select(link => link.IngredientId)).ToArray())
+                    links.Add(new ProductIngredient { ProductId = id, IngredientId = key });
+                await _context.SaveChangesAsync();
+                return Ok(existingProduct);
+            });
         }
 
         [HttpDelete("{id:int}")]
@@ -182,7 +140,7 @@ namespace DellyBellyAPI.Controllers
         [Authorize("Products.Create")]
         public async Task<IActionResult> UploadProductPhoto(int id, IFormFile file)
         {
-            var product = await _productService.GetByIdAsync(id);
+            var product = await _context.Products.Where(p => p.Id == id).Select(p => new { p.Id, p.Name }).FirstOrDefaultAsync();
             if (product == null) return NotFound();
 
             using var stream = file.OpenReadStream();
@@ -197,10 +155,9 @@ namespace DellyBellyAPI.Controllers
                 ProductId = id
             };
 
-            product.Images ??= new List<ImageEntity>();
-            product.Images.Add(image);
+            _context.Images.Add(image);
 
-            await _productService.UpdateAsync(product);
+            await _context.SaveChangesAsync();
 
             return Ok(new { product.Id, product.Name, image.FileName });
         }
@@ -241,10 +198,10 @@ namespace DellyBellyAPI.Controllers
         [Authorize("Products.Edit")]
         public async Task<IActionResult> UpdateProductPhoto(int id, int imageId, IFormFile file)
         {
-            var product = await _productService.GetByIdAsync(id);
+            var product = await _context.Products.Where(p => p.Id == id).Select(p => new { p.Id, p.Name }).FirstOrDefaultAsync();
             if (product == null) return NotFound();
 
-            var image = product.Images?.FirstOrDefault(i => i.Id == imageId);
+            var image = await _context.Images.SingleOrDefaultAsync(i => i.ProductId == id && i.Id == imageId);
             if (image == null) return NotFound();
 
             using var stream = file.OpenReadStream();
@@ -256,7 +213,7 @@ namespace DellyBellyAPI.Controllers
             image.UploadedAt = DateTimeHelper.GetIndianTime();
             image.Source = "Product";
 
-            await _productService.UpdateAsync(product);
+            await _context.SaveChangesAsync();
             return Ok(new { product.Id, product.Name, image.FileName });
         }
 
@@ -277,30 +234,35 @@ namespace DellyBellyAPI.Controllers
         [Authorize("Products.Edit")]
         public async Task<IActionResult> SetPrimaryImage(int id, int imageId)
         {
-            var images = await _context.Images
-                .Where(i => i.ProductId == id)
-                .ToListAsync();
-
-            var targetImage = images.FirstOrDefault(i => i.Id == imageId);
-            if (targetImage == null) return NotFound("Image not found");
-
-            var now = DateTimeHelper.GetIndianTime();
-
-            // Set the target image's UploadedAt to an epoch date to guarantee it comes first
-            targetImage.UploadedAt = new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc);
-
-            // Reset any other images that were previously marked as primary to the current time
-            var otherImages = images.Where(i => i.Id != imageId).OrderBy(i => i.UploadedAt).ToList();
-            for (int i = 0; i < otherImages.Count; i++)
+            return await _context.ForProduct<IActionResult>(id, async () =>
             {
-                if (otherImages[i].UploadedAt < new DateTime(2000, 1, 1))
-                {
-                    otherImages[i].UploadedAt = now.AddSeconds(i);
-                }
-            }
+                var images = await _context.Images
+                    .Where(i => i.ProductId == id)
+                    .Select(i => new ImageEntity { Id = i.Id, UploadedAt = i.UploadedAt })
+                    .ToListAsync();
 
-            await _context.SaveChangesAsync();
-            return Ok();
+                var targetImage = images.FirstOrDefault(i => i.Id == imageId);
+                if (targetImage == null) return NotFound("Image not found");
+
+                _context.Images.AttachRange(images);
+                var now = DateTimeHelper.GetIndianTime();
+
+                // Set the target image's UploadedAt to an epoch date to guarantee it comes first
+                targetImage.UploadedAt = new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+
+                // Reset any other images that were previously marked as primary to the current time
+                var otherImages = images.Where(i => i.Id != imageId).OrderBy(i => i.UploadedAt).ToList();
+                for (int i = 0; i < otherImages.Count; i++)
+                {
+                    if (otherImages[i].UploadedAt < new DateTime(2000, 1, 1))
+                    {
+                        otherImages[i].UploadedAt = now.AddSeconds(i);
+                    }
+                }
+
+                await _context.SaveChangesAsync();
+                return Ok();
+            });
         }
     }
 }

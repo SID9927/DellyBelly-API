@@ -32,6 +32,13 @@ const report = value => fetch('/qa/result', {method:'POST',body:value});
 try {
     const visitor = openTab('/menu','visitor');
     await check('anonymous catalogue', () => text(visitor).includes('fixture cake'));
+    visitor.location.href='/product/1';
+    await check('detail with related cards', () => text(visitor).includes('fixture cake') && text(visitor).includes('back to menu'));
+    await check('bounded catalogue requests', () => {
+        const routes = visitor.performance.getEntriesByType('resource').map(r => new URL(r.name));
+        return routes.some(r => r.pathname==='/api/products/paged' && r.searchParams.get('pageSize')==='5')
+            && !routes.some(r => r.pathname==='/api/products');
+    });
     await session('customer');
     const customer = openTab('/profile','customer');
     await check('customer profile', () => text(customer).includes('profile details'));

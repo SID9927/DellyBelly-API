@@ -26,6 +26,6 @@ namespace DellyBelly.Application.Interfaces
             string? search = null,
             string? sortBy = null,
             decimal? minPrice = null,
-            decimal? maxPrice = null);
+            decimal? maxPrice = null, bool menu = false, bool exactCategory = false, CancellationToken cancel = default);
     }
 }

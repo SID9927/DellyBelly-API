@@ -50,31 +50,35 @@ namespace DellyBellyAPI.Controllers
             var customerId = GetCustomerId();
             if (customerId == 0) return Unauthorized();
 
-            // If this is the first address, or IsDefault is true, make others not default
-            var existingCount = await _db.CustomerAddresses.CountAsync(a => a.CustomerId == customerId);
-            bool isDefault = existingCount == 0 || dto.IsDefault;
-
-            if (isDefault && existingCount > 0)
+            return await _db.ForCustomer<IActionResult>(customerId, async () =>
             {
-                var currentDefaults = await _db.CustomerAddresses
-                    .Where(a => a.CustomerId == customerId && a.IsDefault)
-                    .ToListAsync();
-                foreach (var addr in currentDefaults) addr.IsDefault = false;
-            }
+                // If this is the first address, or IsDefault is true, make others not default
+                var hasAddresses = await _db.CustomerAddresses.AnyAsync(a => a.CustomerId == customerId);
+                bool isDefault = !hasAddresses || dto.IsDefault;
 
-            var address = new CustomerAddress
-            {
-                CustomerId = customerId,
-                Type = dto.Type,
-                AddressText = dto.AddressText,
-                IsDefault = isDefault,
-                CreatedAt = DateTime.UtcNow
-            };
+                if (isDefault && hasAddresses)
+                {
+                    var currentDefaults = await _db.CustomerAddresses
+                        .Where(a => a.CustomerId == customerId && a.IsDefault)
+                        .ToListAsync();
+                    foreach (var addr in currentDefaults) addr.IsDefault = false;
+                    if (currentDefaults.Count > 0) await _db.SaveChangesAsync();
+                }
 
-            _db.CustomerAddresses.Add(address);
-            await _db.SaveChangesAsync();
+                var address = new CustomerAddress
+                {
+                    CustomerId = customerId,
+                    Type = dto.Type,
+                    AddressText = dto.AddressText,
+                    IsDefault = isDefault,
+                    CreatedAt = DateTime.UtcNow
+                };
 
-            return Ok(new CustomerAddressResponseDto(address.Id, address.Type, address.AddressText, address.IsDefault));
+                _db.CustomerAddresses.Add(address);
+                await _db.SaveChangesAsync();
+
+                return Ok(new CustomerAddressResponseDto(address.Id, address.Type, address.AddressText, address.IsDefault));
+            });
         }
 
         [HttpDelete("{id}")]
@@ -84,24 +88,27 @@ namespace DellyBellyAPI.Controllers
             var customerId = GetCustomerId();
             if (customerId == 0) return Unauthorized();
 
-            var address = await _db.CustomerAddresses.FirstOrDefaultAsync(a => a.Id == id && a.CustomerId == customerId);
-            if (address == null) return NotFound();
-
-            _db.CustomerAddresses.Remove(address);
-            await _db.SaveChangesAsync();
-
-            // If we deleted the default, make another one default
-            if (address.IsDefault)
+            return await _db.ForCustomer<IActionResult>(customerId, async () =>
             {
-                var nextAddress = await _db.CustomerAddresses.FirstOrDefaultAsync(a => a.CustomerId == customerId);
-                if (nextAddress != null)
-                {
-                    nextAddress.IsDefault = true;
-                    await _db.SaveChangesAsync();
-                }
-            }
+                var address = await _db.CustomerAddresses.FirstOrDefaultAsync(a => a.Id == id && a.CustomerId == customerId);
+                if (address == null) return NotFound();
 
-            return Ok(new { message = "Address deleted successfully." });
+                _db.CustomerAddresses.Remove(address);
+                await _db.SaveChangesAsync();
+
+                // If we deleted the default, make another one default
+                if (address.IsDefault)
+                {
+                    var nextAddress = await _db.CustomerAddresses.FirstOrDefaultAsync(a => a.CustomerId == customerId);
+                    if (nextAddress != null)
+                    {
+                        nextAddress.IsDefault = true;
+                        await _db.SaveChangesAsync();
+                    }
+                }
+
+                return Ok(new { message = "Address deleted successfully." });
+            });
         }
 
         [HttpPut("{id}/default")]
@@ -111,18 +118,22 @@ namespace DellyBellyAPI.Controllers
             var customerId = GetCustomerId();
             if (customerId == 0) return Unauthorized();
 
-            var newDefault = await _db.CustomerAddresses.FirstOrDefaultAsync(a => a.Id == id && a.CustomerId == customerId);
-            if (newDefault == null) return NotFound();
+            return await _db.ForCustomer<IActionResult>(customerId, async () =>
+            {
+                var newDefault = await _db.CustomerAddresses.FirstOrDefaultAsync(a => a.Id == id && a.CustomerId == customerId);
+                if (newDefault == null) return NotFound();
 
-            var currentDefaults = await _db.CustomerAddresses
-                    .Where(a => a.CustomerId == customerId && a.IsDefault)
-                    .ToListAsync();
-            foreach (var addr in currentDefaults) addr.IsDefault = false;
+                var currentDefaults = await _db.CustomerAddresses
+                        .Where(a => a.CustomerId == customerId && a.IsDefault)
+                        .ToListAsync();
+                foreach (var addr in currentDefaults) addr.IsDefault = false;
+                if (currentDefaults.Count > 0) await _db.SaveChangesAsync();
 
-            newDefault.IsDefault = true;
-            await _db.SaveChangesAsync();
+                newDefault.IsDefault = true;
+                await _db.SaveChangesAsync();
 
-            return Ok(new { message = "Default address updated." });
+                return Ok(new { message = "Default address updated." });
+            });
         }
     }
 }

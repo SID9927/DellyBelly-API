@@ -21,6 +21,11 @@ if (args is ["--otp-restart", var folder, var operation])
     if (result != (operation != "replay")) throw new Exception("Unexpected OTP restart result");
     return;
 }
+if (args is ["--phase3"])
+{
+    await SqlQa.Run(phase3: true);
+    return;
+}
 if (args is ["--runtime-qa"])
 {
     await SqlQa.Run(runtimeOnly: true);
@@ -338,6 +343,9 @@ await Call("DELETE","categories/1",403,manager);
 await Call("DELETE","ingredients/1",403,manager);
 await Call("DELETE","products/1/delete-photo/1",403,manager);
 await Call("POST","wishlist/toggle/1",200,customer);
+var cards = await Call("GET","wishlist?cards=true",200,customer);
+Check(cards.Contains("\"product\"") && !cards.Contains("\"data\""), "wishlist card metadata");
+await Call("GET","wishlist?cards=true",403,staff);
 await Call("POST","wishlist/toggle/1",403,staff);
 var signup = new { firstName = "Test", lastName = "Account", mobile = "1234567890", password = "",
     address = "test", gender = "other", dateOfBirth = "1990-01-01", email = Email("ordinary") };
