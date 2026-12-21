@@ -21,6 +21,11 @@ if (args is ["--otp-restart", var folder, var operation])
     if (result != (operation != "replay")) throw new Exception("Unexpected OTP restart result");
     return;
 }
+if (args is ["--wishlist-qa"])
+{
+    await SqlQa.Run(wishlistOnly: true);
+    return;
+}
 if (args is ["--phase3"])
 {
     await SqlQa.Run(phase3: true);
@@ -347,6 +352,13 @@ var cards = await Call("GET","wishlist?cards=true",200,customer);
 Check(cards.Contains("\"product\"") && !cards.Contains("\"data\""), "wishlist card metadata");
 await Call("GET","wishlist?cards=true",403,staff);
 await Call("POST","wishlist/toggle/1",403,staff);
+await Call("POST","wishlist/toggle/1?desired=true",403,staff);
+await Call("POST","wishlist/toggle/1?desired=true",401);
+foreach (var desired in new[] { true, true, false, false })
+{
+    var membership = await Call("POST","wishlist/toggle/1?desired="+desired,200,customer);
+    Check(JsonDocument.Parse(membership).RootElement.GetProperty("isAdded").GetBoolean()==desired,"desired wishlist state");
+}
 var signup = new { firstName = "Test", lastName = "Account", mobile = "1234567890", password = "",
     address = "test", gender = "other", dateOfBirth = "1990-01-01", email = Email("ordinary") };
 await Call("POST","customer-auth/register",400,null,signup);

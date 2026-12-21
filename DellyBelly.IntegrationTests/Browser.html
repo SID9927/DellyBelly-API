@@ -40,6 +40,17 @@ try {
             && !routes.some(r => r.pathname==='/api/products');
     });
     await session('customer');
+    const shop = openTab('/menu','shop');
+    const favorite = () => shop.document.querySelector('button[aria-label="Favorite"]');
+    await check('customer heart', () => shop.location.pathname.startsWith('/menu') && !!favorite());
+    favorite().click();
+    await check('heart selected', () => favorite()?.getAttribute('aria-pressed')==='true');
+    await check('wishlist mutation completed', () => shop.performance.getEntriesByType('resource')
+        .some(r => r.name.includes('/wishlist/toggle/1?desired=true')));
+    shop.location.href='/wishlist';
+    await check('wishlist count after navigation', () => text(shop).includes('favorites (1)'));
+    shop.document.querySelector('svg.lucide-trash-2,svg.lucide-trash2').closest('button').click();
+    await check('wishlist count after removal', () => text(shop).includes('favorites (0)'));
     const customer = openTab('/profile','customer');
     await check('customer profile', () => text(customer).includes('profile details'));
     const cms = openTab('/admin/login','cms');

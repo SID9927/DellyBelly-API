@@ -50,12 +50,12 @@ namespace DellyBellyAPI.Controllers
 
         [HttpPost("toggle/{productId}")]
         [Authorize(Access.Customer)]
-        public async Task<IActionResult> ToggleWishlist(int productId)
+        public async Task<IActionResult> ToggleWishlist(int productId, [FromQuery] bool? desired = null)
         {
             var userIdStr = User.FindFirstValue(ClaimTypes.NameIdentifier);
             if (!int.TryParse(userIdStr, out int userId)) return Unauthorized();
 
-            var isAdded = await _wishlistService.ToggleWishlistAsync(userId, productId);
+            var isAdded = await _wishlistService.ToggleWishlistAsync(userId, productId, desired);
             return Ok(new { isAdded });
         }
 
