@@ -45,10 +45,7 @@ builder.Services.AddSwaggerGen();
 
 // ── CORS ──────────────────────────────────────────────────────────────────────
 builder.Services.AddCors(options =>
-{
-    options.AddPolicy("AllowAll", b =>
-        b.AllowAnyOrigin().AllowAnyMethod().AllowAnyHeader());
-});
+    options.AddPolicy(BrowserCors.Policy, BrowserCors.ForEnvironment(builder.Environment.EnvironmentName)));
 
 // ── Application Services ─────────────────────────────────────────────────────
 builder.Services.AddScoped<ICategoryService, CategoryService>();
@@ -86,7 +83,8 @@ var app = builder.Build();
 EmailTemplateHelper.SupportEmail = builder.Configuration["App:SupportEmail"] ?? "5065sid@gmail.com";
 EmailTemplateHelper.SupportPhone = builder.Configuration["App:SupportPhone"] ?? "+91 9927-666062";
 
-app.UseCors("AllowAll");
+app.UseRouting();
+app.UseBrowserCors();
 
 if (app.Environment.IsDevelopment())
 {
