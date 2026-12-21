@@ -1,3 +1,5 @@
+using System.ComponentModel.DataAnnotations;
+
 using System;
 using System.Collections.Generic;
 using System.Text;
@@ -9,9 +11,10 @@ namespace DellyBelly.Domain.Entities
         public int Id { get; set; }
         public bool IsActive { get; set; } = true;
 
-        public string FileName { get; set; }
+        public required string FileName { get; set; }
         public string ContentType { get; set; } = "image/webp";
-        public byte[] Data { get; set; }
+        [Required]
+        public byte[]? Data { get; set; }
         public DateTime UploadedAt { get; set; } = DateTime.UtcNow;
     }
 }

@@ -19,7 +19,7 @@ internal static class SqlQa
         Console.WriteLine("PASS " + message);
     }
 
-    public static async Task Run(bool runtimeOnly = false)
+    public static async Task Run(bool runtimeOnly = false, bool phase3 = false, bool wishlistOnly = false)
     {
         // There is deliberately no argument, environment or configuration for a server or database.
         var name = "DellyQA" + Guid.NewGuid().ToString("N")[..15];
@@ -40,11 +40,60 @@ internal static class SqlQa
                 await master.OpenAsync();
                 await Exec(master, $"CREATE DATABASE [{name}]");
                 server.InitialCatalog = name;
-                try { await Test(server.ConnectionString, runtimeOnly); }
+                try
+                {
+                    if (wishlistOnly) await WishlistLocks(server.ConnectionString);
+                    else if (phase3) await Phase3.Run(server.ConnectionString);
+                    else await Test(server.ConnectionString, runtimeOnly);
+                }
                 finally { await Exec(master, $"DROP DATABASE [{name}]"); }
             }
         }
         finally { Local("stop"); Local("delete"); }
+    }
+
+    private static async Task WishlistLocks(string connection)
+    {
+        await using var owner = new SqlConnection(connection);
+        await owner.OpenAsync();
+        await Exec(owner, """
+            CREATE TABLE dbo.Wishlists(Id int IDENTITY PRIMARY KEY, UserId int NOT NULL,
+                ProductId int NOT NULL, AddedAt datetime NOT NULL, UNIQUE(UserId,ProductId));
+            CREATE USER WishlistFixture WITHOUT LOGIN;
+            GRANT SELECT,INSERT,DELETE ON dbo.Wishlists TO WishlistFixture;
+            """);
+        async Task<bool> Write(int customer, int? product, bool desired = true)
+        {
+            await using var db = new ApplicationDbContext(new DbContextOptionsBuilder<ApplicationDbContext>()
+                .UseSqlServer(connection).Options);
+            await db.Database.OpenConnectionAsync();
+            await db.Database.ExecuteSqlRawAsync("EXECUTE AS USER='WishlistFixture'");
+            var service = new DellyBelly.Application.Services.WishlistService(db);
+            return product.HasValue ? await service.ToggleWishlistAsync(customer, product.Value, desired)
+                : await service.ClearWishlistAsync(customer);
+        }
+
+        Check(await Write(1,1) && !await Write(1,1,false), "restricted wishlist add/remove");
+        await Exec(owner, """
+            BEGIN TRAN;
+            DECLARE @rc int;
+            EXEC @rc=sys.sp_getapplock @Resource='Wishlist:1:1', @LockMode='Exclusive', @LockOwner='Transaction';
+            IF @rc<0 THROW 52500,'Test lock failed',1;
+            """);
+        var blocked = Write(1,1);
+        try
+        {
+            var others = await Task.WhenAll(Write(1,2), Write(2,1));
+            Check(others.All(x => x) && !blocked.IsCompleted, "wishlist lock isolates one pair");
+        }
+        finally { await Exec(owner, "ROLLBACK"); }
+        Check(await blocked, "wishlist resumes after release");
+        await Task.WhenAll(Enumerable.Range(0,8).Select(_ => Write(1,1)));
+        Check(Convert.ToInt32(await Exec(owner,"SELECT COUNT(*) FROM dbo.Wishlists")) == 3,
+            "wishlist duplicate prevention");
+        await Write(1,null);
+        Check(Convert.ToInt32(await Exec(owner,"SELECT SUM(UserId) FROM dbo.Wishlists")) == 2,
+            "restricted wishlist clear preserves other customer");
     }
 
     private static async Task<object?> Exec(SqlConnection conn, string sql)

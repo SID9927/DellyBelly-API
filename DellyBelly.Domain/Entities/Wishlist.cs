@@ -10,12 +10,12 @@ namespace DellyBelly.Domain.Entities
         public int UserId { get; set; }
         
         [ForeignKey("UserId")]
-        public virtual Customer User { get; set; }
+        public virtual Customer? User { get; set; }
 
         public int ProductId { get; set; }
 
         [ForeignKey("ProductId")]
-        public virtual Product Product { get; set; }
+        public virtual Product? Product { get; set; }
 
         public DateTime AddedAt { get; set; }
     }

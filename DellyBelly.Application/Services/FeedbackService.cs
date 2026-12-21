@@ -60,10 +60,7 @@ namespace DellyBelly.Application.Services
 
         public async Task<IEnumerable<Feedback>> GetAllFeedbacksAsync(bool? approvedOnly = null)
         {
-            var query = _context.Feedbacks
-                .Include(f => f.User)
-                .Include(f => f.Category)
-                .AsNoTracking();
+            var query = _context.Feedbacks.AsNoTracking();
 
             if (approvedOnly.HasValue)
             {
@@ -71,8 +68,14 @@ namespace DellyBelly.Application.Services
             }
 
             return await query
-                .OrderByDescending(f => f.SubmittedAt)
-                .ToListAsync();
+                .OrderByDescending(f => f.SubmittedAt).ThenBy(f => f.Id)
+                .Select(f => new Feedback
+                {
+                    Id = f.Id, Subject = f.Subject, Comment = f.Comment, Rating = f.Rating,
+                    IsApproved = f.IsApproved, SubmittedAt = f.SubmittedAt, CategoryId = f.CategoryId,
+                    User = f.User == null ? null : new Customer { FullName = f.User.FullName, Email = "", PhoneNumber = "", Address = "" },
+                    Category = f.Category == null ? null : new FeedbackCategory { Name = f.Category.Name, Description = "" }
+                }).ToListAsync();
         }
 
         public async Task<Feedback?> GetFeedbackByIdAsync(int id)

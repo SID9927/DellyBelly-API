@@ -23,7 +23,7 @@ namespace DellyBelly.Application.Services
         public async Task<IEnumerable<Category>> GetAllAsync()
         {
             const string cacheKey = "all_categories";
-            if (!_cache.TryGetValue(cacheKey, out IEnumerable<Category> categories))
+            if (!_cache.TryGetValue(cacheKey, out IEnumerable<Category>? categories) || categories is null)
             {
                 // Step 1: load categories (no images yet)
                 var list = await _context.Categories
@@ -43,7 +43,7 @@ namespace DellyBelly.Application.Services
                 var imageMetas = await _context.Images
                     .AsNoTracking()
                     .Where(i => i.CategoryId.HasValue && catIds.Contains(i.CategoryId.Value) && i.Source == "Category")
-                    .Select(i => new { i.Id, i.CategoryId, i.ContentType, i.FileName })
+                    .Select(i => new { i.Id, CategoryId = i.CategoryId.GetValueOrDefault(), i.ContentType, i.FileName })
                     .ToListAsync();
 
                 var imgLookup = imageMetas.ToDictionary(i => i.CategoryId);

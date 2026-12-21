@@ -39,7 +39,7 @@ namespace DellyBellyAPI.Controllers
             var category = new FeedbackCategory
             {
                 Name = dto.Name,
-                Description = dto.Description,
+                Description = dto.Description ?? string.Empty,
                 IsActive = dto.IsActive
             };
             var created = await _feedbackService.CreateCategoryAsync(category);
@@ -54,7 +54,7 @@ namespace DellyBellyAPI.Controllers
             if (existing == null) return NotFound();
 
             existing.Name = dto.Name;
-            existing.Description = dto.Description;
+            existing.Description = dto.Description ?? string.Empty;
             existing.IsActive = dto.IsActive;
 
             await _feedbackService.UpdateCategoryAsync(existing);

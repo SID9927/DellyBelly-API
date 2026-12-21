@@ -21,6 +21,16 @@ if (args is ["--otp-restart", var folder, var operation])
     if (result != (operation != "replay")) throw new Exception("Unexpected OTP restart result");
     return;
 }
+if (args is ["--wishlist-qa"])
+{
+    await SqlQa.Run(wishlistOnly: true);
+    return;
+}
+if (args is ["--phase3"])
+{
+    await SqlQa.Run(phase3: true);
+    return;
+}
 if (args is ["--runtime-qa"])
 {
     await SqlQa.Run(runtimeOnly: true);
@@ -31,12 +41,13 @@ if (args.Contains("--sql-qa"))
     await SqlQa.Run();
     return;
 }
+await ImageRegression.Run();
 var shared = Directory.CreateTempSubdirectory("DellyOtpRestart").FullName;
 foreach (var step in new[] { "issue", "consume", "replay" })
 {
     var start = new System.Diagnostics.ProcessStartInfo(Environment.ProcessPath!) { UseShellExecute=false };
     if (Path.GetFileNameWithoutExtension(Environment.ProcessPath) == "dotnet")
-        start.ArgumentList.Add(typeof(Program).Assembly.Location);
+        start.ArgumentList.Add(typeof(FakeMail).Assembly.Location);
     start.ArgumentList.Add("--otp-restart");
     start.ArgumentList.Add(shared);
     start.ArgumentList.Add(step);
@@ -56,6 +67,7 @@ b.Configuration["Jwt:Issuer"] = b.Configuration["Jwt:Audience"] = "isolated";
 b.WebHost.UseUrls("http://127.0.0.1:0");
 var dataRoot = new Microsoft.EntityFrameworkCore.Storage.InMemoryDatabaseRoot();
 b.Services.AddDbContext<ApplicationDbContext>(o => o.UseInMemoryDatabase("local", dataRoot));
+b.Services.AddCors(options => options.AddPolicy(BrowserCors.Policy, BrowserCors.ForEnvironment("Staging")));
 b.Services.AddMemoryCache();
 b.Services.AddSingleton<IEmailService, FakeMail>();
 b.Services.AddScoped<IEmployeeService, EmployeeService>();
@@ -102,6 +114,7 @@ if (qaDist != null)
     app.MapFallbackToFile("index.html").AllowAnonymous();
 }
 app.UseRouting();
+app.UseBrowserCors();
 app.UseMiddleware<RequestResponseLoggingMiddleware>();
 app.UseAuthentication();
 app.UseAuthorization();
@@ -212,9 +225,10 @@ if (qaDist != null)
 }
 // A second application service provider shares only the test database and signing configuration.
 // No shared memory cache, HTTP clients, accounts or email provider from a real environment.
-ServiceProvider NewInstance()
+IHost NewInstance()
 {
-    var services = new ServiceCollection();
+    var host = Host.CreateEmptyApplicationBuilder(new HostApplicationBuilderSettings());
+    var services = host.Services;
     services.AddSingleton<IConfiguration>(b.Configuration);
     services.AddMemoryCache();
     services.AddSingleton<MailboxChallenges>();
@@ -223,7 +237,7 @@ ServiceProvider NewInstance()
     services.AddDbContext<ApplicationDbContext>(o => o.UseInMemoryDatabase("local", dataRoot));
     services.AddTransient<DellyBellyAPI.Controllers.CustomerAuthController>();
     services.AddTransient<DellyBellyAPI.Controllers.AuthController>();
-    return services.BuildServiceProvider();
+    return host.Build();
 }
 
 var store = (TestGrantStore)scope.ServiceProvider.GetRequiredService<IGrantStore>();
@@ -232,6 +246,52 @@ var customer = await Login("customer");
 var super = await Login("super_admin");
 var staff = await Login("staff");
 var manager = await Login("manager");
+const string qaOrigin = "https://delly-belly.netlify.app";
+const string productionOrigin = "https://www.dellybelly.in";
+const string localOrigin = "http://localhost:5173";
+foreach (var (environment, expected) in new[] {
+    ("Development", localOrigin), ("Staging", qaOrigin), ("Production", productionOrigin), ("Unknown", "") })
+{
+    var policy = BrowserCors.ForEnvironment(environment);
+    Check(!policy.SupportsCredentials && !policy.AllowAnyOrigin, "no wildcard or credential sharing");
+    foreach (var origin in new[] { localOrigin, qaOrigin, productionOrigin, "null", "https://untrusted.invalid",
+             qaOrigin + ".invalid", productionOrigin + ".invalid", "http://www.dellybelly.in" })
+        Check(policy.IsOriginAllowed(origin) == (origin == expected), environment + " origin isolation");
+}
+async Task CorsRequest(string origin, string? token, int status, bool allowed, string? method = null)
+{
+    using var request = new HttpRequestMessage(method == null ? HttpMethod.Get : HttpMethod.Options, "wishlist");
+    request.Headers.Add("Origin", origin);
+    if (token != null) request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+    if (method != null)
+    {
+        request.Headers.Add("Access-Control-Request-Method", method);
+        request.Headers.Add("Access-Control-Request-Headers", "authorization,content-type,x-tunnel-skip-anti-phishing-page");
+    }
+    using var response = await http.SendAsync(request);
+    Check((int)response.StatusCode == status, "CORS response status");
+    Check(!response.Headers.Contains("Access-Control-Allow-Credentials"), "no credential sharing");
+    Check(response.Headers.Vary.Contains("Origin"), "origin cache isolation");
+    var hasOrigin = response.Headers.TryGetValues("Access-Control-Allow-Origin", out var values);
+    Check(allowed ? hasOrigin && values?.Single() == origin : !hasOrigin, "exact CORS origin");
+    if (allowed && method != null)
+    {
+        var methods = string.Join(",", response.Headers.GetValues("Access-Control-Allow-Methods")).Split(',');
+        var headers = string.Join(",", response.Headers.GetValues("Access-Control-Allow-Headers")).ToLowerInvariant().Split(',');
+        Check(methods.Contains(method) && !methods.Contains("TRACE"), "allowed verbs");
+        Check(new[] { "authorization", "content-type", "x-tunnel-skip-anti-phishing-page" }.All(headers.Contains)
+            && !headers.Contains("cookie") && !headers.Contains("*"), "explicit request headers");
+    }
+}
+foreach (var verb in new[] { "GET", "POST", "PUT", "PATCH", "DELETE" })
+    await CorsRequest(qaOrigin, null, 204, true, verb);
+await CorsRequest("https://untrusted.invalid", null, 204, false, "POST");
+await CorsRequest("null", null, 204, false, "GET");
+await CorsRequest(qaOrigin, null, 401, true);
+await CorsRequest(qaOrigin, "invalid", 401, true);
+await CorsRequest(qaOrigin, staff, 403, true);
+await CorsRequest(qaOrigin, customer, 200, true);
+await CorsRequest("https://untrusted.invalid", customer, 200, false);
 var disabledStore = new SqlGrantStore(db, new PermissionMode(false));
 Check(!disabledStore.Enabled, "SQL feature off by default");
 Check((await disabledStore.Authenticate(db, 1, "staff", Email("staff"), default))?.Length == 0,
@@ -251,7 +311,7 @@ Check(!employee.IsEmailVerified && employee.OTP != null, "pending verification")
 await Call("POST", "auth/login", 401, null, new { hire.email, password });
 using (var instance = NewInstance())
 {
-    var verification = await instance.GetRequiredService<DellyBellyAPI.Controllers.AuthController>()
+    var verification = await instance.Services.GetRequiredService<DellyBellyAPI.Controllers.AuthController>()
         .VerifyOtp(new(hire.email, employee.OTP!));
     Check(verification is Microsoft.AspNetCore.Mvc.OkObjectResult, "admin OTP on second instance");
 }
@@ -338,7 +398,17 @@ await Call("DELETE","categories/1",403,manager);
 await Call("DELETE","ingredients/1",403,manager);
 await Call("DELETE","products/1/delete-photo/1",403,manager);
 await Call("POST","wishlist/toggle/1",200,customer);
+var cards = await Call("GET","wishlist?cards=true",200,customer);
+Check(cards.Contains("\"product\"") && !cards.Contains("\"data\""), "wishlist card metadata");
+await Call("GET","wishlist?cards=true",403,staff);
 await Call("POST","wishlist/toggle/1",403,staff);
+await Call("POST","wishlist/toggle/1?desired=true",403,staff);
+await Call("POST","wishlist/toggle/1?desired=true",401);
+foreach (var desired in new[] { true, true, false, false })
+{
+    var membership = await Call("POST","wishlist/toggle/1?desired="+desired,200,customer);
+    Check(JsonDocument.Parse(membership).RootElement.GetProperty("isAdded").GetBoolean()==desired,"desired wishlist state");
+}
 var signup = new { firstName = "Test", lastName = "Account", mobile = "1234567890", password = "",
     address = "test", gender = "other", dateOfBirth = "1990-01-01", email = Email("ordinary") };
 await Call("POST","customer-auth/register",400,null,signup);
@@ -347,7 +417,7 @@ await Call("POST","customer-auth/login",401,null,new { signup.email, password })
 var ordinary = await db.Customers.AsNoTracking().SingleAsync(x => x.Email == signup.email);
 using (var restarted = NewInstance())
 {
-    var verification = await restarted.GetRequiredService<DellyBellyAPI.Controllers.CustomerAuthController>()
+    var verification = await restarted.Services.GetRequiredService<DellyBellyAPI.Controllers.CustomerAuthController>()
         .VerifyOtp(new(signup.email, ordinary.OTP!));
     Check(verification is Microsoft.AspNetCore.Mvc.OkObjectResult, "customer OTP after service restart");
 }
@@ -368,7 +438,7 @@ Check(mail.Welcomed && mail.Code.Length == 6, "welcome and mailbox check");
 var confirmation = new { credential = "external", otp = mail.Code };
 using (var other = NewInstance())
 {
-    var check = await other.GetRequiredService<DellyBellyAPI.Controllers.CustomerAuthController>()
+    var check = await other.Services.GetRequiredService<DellyBellyAPI.Controllers.CustomerAuthController>()
         .GoogleLogin(new("external", mail.Code));
     Check(check is Microsoft.AspNetCore.Mvc.OkObjectResult, "Google mailbox proof accepted by fresh provider");
 }

@@ -53,7 +53,8 @@ namespace DellyBellyAPI.Controllers
             var adminEmail = _config["EmailSettings:FromEmail"];
             string adminBody = EmailTemplateHelper.GetContactAdminTemplate(dto.FullName, dto.Email, dto.PhoneNumber, dto.Message);
             
-            await _emailService.SendEmailAsync(adminEmail, $"[New Inquiry] {dto.FullName} sent a message", adminBody, "Admin Notification");
+            if (!string.IsNullOrWhiteSpace(adminEmail))
+                await _emailService.SendEmailAsync(adminEmail, $"[New Inquiry] {dto.FullName} sent a message", adminBody, "Admin Notification");
 
             // 2. Send Automated Receipt to the User
             string userBody = EmailTemplateHelper.GetContactUserReceiptTemplate(dto.FullName);
