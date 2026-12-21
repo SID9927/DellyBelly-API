@@ -65,7 +65,7 @@ namespace DellyBelly.Shared.Helpers
             </html>";
         }
 
-        public static string GetContactAdminTemplate(string fullName, string email, string phone, string message)
+        public static string GetContactAdminTemplate(string fullName, string email, string? phone, string message)
         {
             return $@"
             <!DOCTYPE html>

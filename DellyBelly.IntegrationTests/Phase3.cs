@@ -120,7 +120,7 @@ internal static class Phase3
         capture.Active=false;
         await Profile("new");
         Check(await api.SetPrimaryImage(1,4) is OkResult && await db.Images.AsNoTracking()
-            .Where(x=>x.Id==4 && x.UploadedAt.Year==1970 && x.Data.Length==65536).AnyAsync(),"primary image keeps binary");
+            .Where(x=>x.Id==4 && x.UploadedAt.Year==1970 && x.Data != null && x.Data.Length==65536).AnyAsync(),"primary image keeps binary");
         db.ChangeTracker.Clear();
         var folder=Path.GetFullPath(Path.Combine(AppContext.BaseDirectory,"../../../../Database/Phase3"));
         string Script(string name) => File.ReadAllText(Path.Combine(folder,name)).Replace("db42454",sql.Database);

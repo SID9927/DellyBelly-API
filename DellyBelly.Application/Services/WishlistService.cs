@@ -22,9 +22,8 @@ namespace DellyBelly.Application.Services
         public async Task<IEnumerable<Wishlist>> GetUserWishlistAsync(int userId)
         {
             var wishlist = await _context.Wishlists
-                .Include(w => w.Product)
-                .ThenInclude(p => p.Images)
-                .Include(w => w.Product.Category)
+                .Include($"{nameof(Wishlist.Product)}.{nameof(Product.Images)}")
+                .Include($"{nameof(Wishlist.Product)}.{nameof(Product.Category)}")
                 .Where(w => w.UserId == userId)
                 .OrderByDescending(w => w.AddedAt)
                 .ToListAsync();

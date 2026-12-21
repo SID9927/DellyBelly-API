@@ -33,10 +33,10 @@ namespace DellyBellyAPI.Controllers
                     .Select(w => new
                     {
                         w.AddedAt,
-                        Product = new
+                        Product = w.Product == null ? null : new
                         {
                             w.Product.Id, w.Product.Name, w.Product.Price,
-                            Category = new { w.Product.Category.Name },
+                            Category = w.Product.Category == null ? null : new { w.Product.Category.Name },
                             Images = w.Product.Images!.OrderBy(i => i.UploadedAt).ThenBy(i => i.Id)
                                 .Take(1).Select(i => new { i.Id }).ToList()
                         }

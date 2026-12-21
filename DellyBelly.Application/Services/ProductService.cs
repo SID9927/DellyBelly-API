@@ -167,8 +167,8 @@ namespace DellyBelly.Application.Services
             // Category filter (case-insensitive match on name)
             if (menu && exactCategory && category != null)
                 query = _context.Database.IsSqlServer()
-                    ? query.Where(p => EF.Functions.Collate(p.Category.Name, "Latin1_General_100_BIN2") == category)
-                    : query.Where(p => p.Category.Name == category);
+                    ? query.Where(p => p.Category != null && EF.Functions.Collate(p.Category.Name, "Latin1_General_100_BIN2") == category)
+                    : query.Where(p => p.Category != null && p.Category.Name == category);
             else if (!string.IsNullOrWhiteSpace(category) && (menu ? category != "all" : category.ToLower() != "all"))
                 query = query.Where(p => p.Category != null &&
                     p.Category.Name.ToLower() == category.ToLower());

@@ -6,7 +6,7 @@ namespace DellyBellyAPI.DTOs
     {
         [Required]
         [MaxLength(100)]
-        public string Name { get; set; }
+        public string Name { get; set; } = string.Empty;
 
         [Required]
         public int CategoryId { get; set; }

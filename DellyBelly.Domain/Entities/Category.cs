@@ -7,8 +7,8 @@ namespace DellyBelly.Domain.Entities
     public class Category
     {
         public int Id { get; set; }                     // Primary Key
-        public string Name { get; set; }                // Category name
-        public string Description { get; set; }         // Optional description
+        public required string Name { get; set; }                // Category name
+        public required string Description { get; set; }         // Optional description
         public bool IsActive { get; set; } = true;      // Active flag
         public DateTime CreatedAt { get; set; } = TimeZoneInfo.ConvertTimeFromUtc(DateTime.UtcNow, TimeZoneInfo.FindSystemTimeZoneById("India Standard Time"));
 
