@@ -20,7 +20,25 @@ namespace DellyBelly.Application.Services
             _cache = cache;
         }
 
+        private static readonly SemaphoreSlim Fill = new(1, 1);
+
         public async Task<IEnumerable<Category>> GetAllAsync()
+        {
+            if (_cache.TryGetValue("all_categories", out IEnumerable<Category>? cached) && cached != null)
+                return cached;
+            await Fill.WaitAsync();
+            try { return await FillAsync(); }
+            finally { Fill.Release(); }
+        }
+
+        private async Task InvalidateAsync()
+        {
+            await Fill.WaitAsync();
+            try { _cache.Remove("all_categories"); }
+            finally { Fill.Release(); }
+        }
+
+        private async Task<IEnumerable<Category>> FillAsync()
         {
             const string cacheKey = "all_categories";
             if (!_cache.TryGetValue(cacheKey, out IEnumerable<Category>? categories) || categories is null)
@@ -37,7 +55,7 @@ namespace DellyBelly.Application.Services
                 {
                     _cache.Set(cacheKey, list, new MemoryCacheEntryOptions()
                         .SetSlidingExpiration(TimeSpan.FromMinutes(10))
-                        .SetAbsoluteExpiration(TimeSpan.FromHours(1)));
+                        .SetAbsoluteExpiration(TimeSpan.FromMinutes(10)));
                     return list;
                 }
                 var imageMetas = await _context.Images
@@ -66,7 +84,7 @@ namespace DellyBelly.Application.Services
 
                 _cache.Set(cacheKey, categories, new MemoryCacheEntryOptions()
                     .SetSlidingExpiration(TimeSpan.FromMinutes(10))
-                    .SetAbsoluteExpiration(TimeSpan.FromHours(1)));
+                    .SetAbsoluteExpiration(TimeSpan.FromMinutes(10)));
             }
             return categories;
         }
@@ -91,7 +109,7 @@ namespace DellyBelly.Application.Services
 
             _context.Categories.Add(category);
             await _context.SaveChangesAsync();
-            _cache.Remove("all_categories"); // Invalidate cache
+            await InvalidateAsync(); // Invalidate cache
             return category;
         }
 
@@ -99,7 +117,7 @@ namespace DellyBelly.Application.Services
         {
             _context.Categories.Update(category);
             await _context.SaveChangesAsync();
-            _cache.Remove("all_categories"); // Invalidate cache
+            await InvalidateAsync(); // Invalidate cache
             return category;
         }
 
@@ -119,7 +137,7 @@ namespace DellyBelly.Application.Services
 
             _context.Categories.Remove(category);
             await _context.SaveChangesAsync();
-            _cache.Remove("all_categories"); // Invalidate cache
+            await InvalidateAsync(); // Invalidate cache
             return true;
         }
     }

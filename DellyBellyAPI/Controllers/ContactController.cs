@@ -28,6 +28,9 @@ namespace DellyBellyAPI.Controllers
         [AllowAnonymous]
         public async Task<IActionResult> SendMessage([FromBody] ContactMessageDto dto)
         {
+            var limits = HttpContext.RequestServices.GetRequiredService<AttemptLimits>();
+            if (!limits.Take("ContactIp", AttemptLimits.Client(HttpContext), 5, out var wait))
+                return AttemptLimits.Reject(HttpContext, wait);
             if (dto == null) return BadRequest();
 
             if (string.IsNullOrWhiteSpace(dto.FullName) || 

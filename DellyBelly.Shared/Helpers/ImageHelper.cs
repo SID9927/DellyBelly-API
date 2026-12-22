@@ -19,9 +19,9 @@ namespace DellyBelly.Shared.Helpers
         /// Images wider/taller than <see cref="MaxDimension"/> are downscaled
         /// proportionally before encoding so they are never stored oversized.
         /// </summary>
-        public static async Task<byte[]> ConvertToWebPAsync(Stream inputStream)
+        public static async Task<byte[]> ConvertToWebPAsync(Stream inputStream, CancellationToken cancel = default)
         {
-            using var image = await Image.LoadAsync(inputStream);
+            using var image = await Image.LoadAsync(new SixLabors.ImageSharp.Formats.DecoderOptions { SkipMetadata = true, MaxFrames = 4 }, inputStream, cancel);
 
             // Downscale only if the image exceeds the max dimension
             if (image.Width > MaxDimension || image.Height > MaxDimension)
@@ -36,17 +36,22 @@ namespace DellyBelly.Shared.Helpers
 
             using var outputStream = new MemoryStream();
 
-            // LOSSY WebP – Quality IS honoured here (unlike Lossless mode).
-            // Lossless WebP ignores Quality and stores raw pixel data, which
-            // inflates small JPEGs by 4-5× – that was the original bug.
-            var encoder = new WebpEncoder
+            // Retain the best bounded encoding. Never persist an unvalidated original.
+            byte[]? best = null;
+            var target = inputStream.CanSeek ? Math.Min(inputStream.Length, 1048576) : 1048576;
+            foreach (var quality in new[] { WebPQuality, 75, 65 })
             {
-                FileFormat = WebpFileFormatType.Lossy,
-                Quality = WebPQuality
-            };
-
-            await image.SaveAsync(outputStream, encoder);
-            return outputStream.ToArray();
+                outputStream.SetLength(0);
+                await image.SaveAsync(outputStream, new WebpEncoder
+                {
+                    FileFormat = WebpFileFormatType.Lossy,
+                    Quality = quality
+                }, cancel);
+                if (outputStream.Length <= 1048576 && (best == null || outputStream.Length < best.Length))
+                    best = outputStream.ToArray();
+                if (best != null && best.Length <= target) break;
+            }
+            return best ?? throw new EncodedImageTooLargeException();
         }
 
         /// <summary>
@@ -54,11 +59,12 @@ namespace DellyBelly.Shared.Helpers
         /// and MIME type ready to be stored in the database.
         /// </summary>
         public static async Task<(byte[] Data, string FileName, string ContentType)> CreateWebPImageAsync(
-            Stream inputStream, string originalFileName)
+            Stream inputStream, string originalFileName, CancellationToken cancel = default)
         {
-            var webpBytes = await ConvertToWebPAsync(inputStream);
+            var webpBytes = await ConvertToWebPAsync(inputStream, cancel);
             var newFileName = Path.GetFileNameWithoutExtension(originalFileName) + ".webp";
             return (webpBytes, newFileName, "image/webp");
         }
     }
+    public sealed class EncodedImageTooLargeException : Exception { }
 }

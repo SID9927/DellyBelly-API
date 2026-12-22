@@ -100,12 +100,13 @@ namespace DellyBellyAPI.Controllers
 
         [HttpPut("{id:int}")]
         [Authorize("Products.Edit")]
-        public async Task<IActionResult> Update(int id, [FromBody] DellyBellyAPI.DTOs.CreateProductDto productDto)
+        public async Task<IActionResult> Update(int id, [FromBody] DellyBellyAPI.DTOs.CreateProductDto productDto, [FromQuery] bool compact = false)
         {
             return await _context.ForProduct<IActionResult>(id, async () =>
             {
-                var existingProduct = await _context.Products.Include(p => p.Images)
-                    .Include(p => p.ProductIngredients!).ThenInclude(link => link.Ingredient)
+                IQueryable<Product> query = _context.Products;
+                if (!compact) query = query.Include(p => p.Images).Include(p => p.ProductIngredients!).ThenInclude(link => link.Ingredient);
+                var existingProduct = await query.Include(p => p.ProductIngredients)
                     .AsSplitQuery().SingleOrDefaultAsync(p => p.Id == id);
                 if (existingProduct == null) return NotFound();
                 existingProduct.Name = productDto.Name;
@@ -123,7 +124,7 @@ namespace DellyBellyAPI.Controllers
                 foreach (var key in desired.Except(links.Select(link => link.IngredientId)).ToArray())
                     links.Add(new ProductIngredient { ProductId = id, IngredientId = key });
                 await _context.SaveChangesAsync();
-                return Ok(existingProduct);
+                return compact ? Ok(new { existingProduct.Id }) : Ok(existingProduct);
             });
         }
 
@@ -144,7 +145,7 @@ namespace DellyBellyAPI.Controllers
             if (product == null) return NotFound();
 
             using var stream = file.OpenReadStream();
-            var (webpBytes, fileName, contentType) = await ImageHelper.CreateWebPImageAsync(stream, file.FileName);
+            var (webpBytes, fileName, contentType) = await ImageHelper.CreateWebPImageAsync(stream, file.FileName, HttpContext.RequestAborted);
 
             var image = new ImageEntity
             {
@@ -170,13 +171,13 @@ namespace DellyBellyAPI.Controllers
             var metadata = await _context.Images
                 .AsNoTracking()
                 .Where(i => i.Id == imageId && i.ProductId == id)
-                .Select(i => new { i.UploadedAt, i.ContentType, i.FileName })
-                .FirstOrDefaultAsync();
+                .Select(i => new { Size = i.Data == null ? 0 : i.Data.Length, i.UploadedAt, i.ContentType, i.FileName })
+                .FirstOrDefaultAsync(HttpContext.RequestAborted);
 
             if (metadata == null) return NotFound();
 
-            var etag = $"\"img-{imageId}-{metadata.UploadedAt.Ticks}\"";
-            Response.Headers["Cache-Control"] = "public, max-age=86400, immutable";
+            var etag = $"\"img-{imageId}-{metadata.Size}-{metadata.UploadedAt.Ticks}\"";
+            Response.Headers["Cache-Control"] = "public, no-cache";
             Response.Headers["ETag"] = etag;
 
             var requestETag = Request.Headers["If-None-Match"].ToString();
@@ -185,13 +186,12 @@ namespace DellyBellyAPI.Controllers
                 return StatusCode(304);
             }
 
-            var image = await _context.Images
-                .AsNoTracking()
-                .FirstOrDefaultAsync(i => i.Id == imageId && i.ProductId == id);
-
-            if (image?.Data == null) return NotFound();
-
-            return File(image.Data, image.ContentType, image.FileName);
+            var cache = HttpContext.RequestServices.GetRequiredService<PhotoCache>();
+            var data = await cache.Read(etag, () => _context.Images.AsNoTracking()
+                .Where(i => i.Id == imageId && i.ProductId == id && i.UploadedAt == metadata.UploadedAt)
+                .Select(i => i.Data).FirstOrDefaultAsync(HttpContext.RequestAborted));
+            if (data == null) return NotFound();
+            return File(data, metadata.ContentType, metadata.FileName);
         }
 
         [HttpPut("{id:int}/update-photo/{imageId:int}")]
@@ -205,7 +205,7 @@ namespace DellyBellyAPI.Controllers
             if (image == null) return NotFound();
 
             using var stream = file.OpenReadStream();
-            var (webpBytes, fileName, contentType) = await ImageHelper.CreateWebPImageAsync(stream, file.FileName);
+            var (webpBytes, fileName, contentType) = await ImageHelper.CreateWebPImageAsync(stream, file.FileName, HttpContext.RequestAborted);
 
             image.FileName = fileName;
             image.ContentType = contentType;
@@ -247,8 +247,9 @@ namespace DellyBellyAPI.Controllers
                 _context.Images.AttachRange(images);
                 var now = DateTimeHelper.GetIndianTime();
 
-                // Set the target image's UploadedAt to an epoch date to guarantee it comes first
-                targetImage.UploadedAt = new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+                // Keep the primary sort sentinel, but never reuse the same cache version on re-selection.
+                targetImage.UploadedAt = new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc)
+                    .AddTicks(now.Ticks % TimeSpan.TicksPerDay + (now.DayOfYear - 1L) % 365 * TimeSpan.TicksPerDay);
 
                 // Reset any other images that were previously marked as primary to the current time
                 var otherImages = images.Where(i => i.Id != imageId).OrderBy(i => i.UploadedAt).ToList();

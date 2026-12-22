@@ -50,7 +50,7 @@ public sealed class MailboxChallenges(IConfiguration config)
         }
         if (issue)
         {
-            Write(new(value, DateTime.UtcNow.AddMinutes(10), 5));
+            Write(new(value, DateTime.UtcNow.AddMinutes(10), Math.Clamp(config.GetValue("Limits:Verify", 5), 1, 5)));
             return true;
         }
         if (file.Length is 0 or > 4096) return false;
