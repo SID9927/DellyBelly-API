@@ -46,7 +46,7 @@ public static class AuthSetup
                     context.Connection.RemoteIpAddress?.ToString() ?? "unknown",
                     _ => new System.Threading.RateLimiting.FixedWindowRateLimiterOptions
                     {
-                        PermitLimit = 12, Window = TimeSpan.FromMinutes(1)
+                        PermitLimit = Math.Clamp(builder.Configuration.GetValue("Limits:VerificationIpPerMinute", 12), 1, 120), Window = TimeSpan.FromMinutes(1)
                     }));
         });
     }

@@ -21,8 +21,27 @@ namespace DellyBelly.API.Controllers
 
         [HttpGet("dashboard-counts")]
         [Authorize(Access.Workforce)]
-        public async Task<IActionResult> Counts([FromServices] DellyBelly.Infrastructure.Data.ApplicationDbContext db) =>
-            Ok(new { totalCustomers = await db.Customers.CountAsync(), totalImages = await db.Galleries.CountAsync() });
+        public async Task<IActionResult> Counts([FromServices] DellyBelly.Infrastructure.Data.ApplicationDbContext db,
+            [FromQuery] bool summary = false)
+        {
+            var cancel = HttpContext.RequestAborted;
+            var totalCustomers = await db.Customers.CountAsync(cancel);
+            var totalImages = await db.Galleries.CountAsync(cancel);
+            if (!summary) return Ok(new { totalCustomers, totalImages });
+
+            Response.Headers.CacheControl = "private, no-store";
+            var groups = await db.Products.GroupBy(p => p.CategoryId)
+                .Select(g => new { categoryId = g.Key, count = g.Count() }).ToListAsync(cancel);
+            var reviewsAllowed = User.HasClaim(Permissions.Claim, "Feedback.View");
+            var pendingReviews = reviewsAllowed ? await db.Feedbacks.CountAsync(f => !f.IsApproved, cancel) : 0;
+            var feedbacks = reviewsAllowed ? await db.Feedbacks.OrderByDescending(f => f.SubmittedAt).ThenBy(f => f.Id)
+                .Take(5).Select(f => new { f.Id, f.Comment, f.Rating, f.IsApproved, f.SubmittedAt,
+                    fullName = f.User == null ? "Anonymous" : f.User.FullName }).ToListAsync(cancel) : [];
+            var customers = User.IsInRole(Access.Admin) || User.IsInRole(Access.Super)
+                ? await db.Customers.OrderByDescending(x => x.CreatedAt).ThenByDescending(x => x.Id)
+                    .Take(5).Select(x => new { x.Id, name = x.FullName, orders = 0, tier = "Bronze" }).ToListAsync(cancel) : [];
+            return Ok(new { totalCustomers, totalImages, groups, pendingReviews, feedbacks, customers });
+        }
 
         [HttpGet]
         [Authorize(Access.Administration)]

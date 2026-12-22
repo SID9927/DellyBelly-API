@@ -71,7 +71,8 @@ namespace DellyBelly.Application.Services
                 };
                 mailMessage.To.Add(toEmail);
 
-                await client.SendMailAsync(mailMessage);
+                using var budget = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+                await client.SendMailAsync(mailMessage, budget.Token);
                 isSuccess = true;
                 return true;
             }
@@ -82,6 +83,7 @@ namespace DellyBelly.Application.Services
             }
             finally
             {
+                if (!isSuccess) Console.Error.WriteLine("Email was not accepted. Check provider availability and configuration.");
                 // Always log the attempt to history
                 await LogEmailAsync(toEmail, subject, purpose, isSuccess);
             }
@@ -118,7 +120,7 @@ namespace DellyBelly.Application.Services
         public async Task<int> SendBroadcastAsync(IEnumerable<string> toEmails, string subject, string body, string purpose)
         {
             int successCount = 0;
-            foreach (var email in toEmails)
+            foreach (var email in toEmails.Distinct(StringComparer.OrdinalIgnoreCase))
             {
                 var success = await SendEmailAsync(email, subject, body, purpose);
                 if (success) successCount++;
@@ -140,7 +142,8 @@ namespace DellyBelly.Application.Services
                     IsSuccess = success
                 };
                 _context.EmailLogs.Add(log);
-                await _context.SaveChangesAsync();
+                try { await _context.SaveChangesAsync(); }
+                finally { _context.Entry(log).State = EntityState.Detached; }
             }
             catch (Exception)
             {

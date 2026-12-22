@@ -124,7 +124,7 @@ namespace DellyBellyAPI.Controllers
                 return BadRequest("No file uploaded.");
 
             using var stream = file.OpenReadStream();
-            var (webpBytes, fileName, contentType) = await ImageHelper.CreateWebPImageAsync(stream, file.FileName);
+            var (webpBytes, fileName, contentType) = await ImageHelper.CreateWebPImageAsync(stream, file.FileName, HttpContext.RequestAborted);
 
             var defaultLabel = DefaultHeroSlots.First(s => s.SlotOrder == slotOrder).DefaultLabel;
             var adminName = User.FindFirstValue("name") ?? User.Identity?.Name ?? "Admin";

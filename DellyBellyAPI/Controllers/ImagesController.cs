@@ -24,7 +24,7 @@ namespace DellyBelly.API.Controllers
                 return BadRequest("No file uploaded.");
 
             using var stream = file.OpenReadStream();
-            var webpBytes = await ImageHelper.ConvertToWebPAsync(stream);
+            var webpBytes = await ImageHelper.ConvertToWebPAsync(stream, HttpContext.RequestAborted);
 
             var imageEntity = new ImageEntity
             {

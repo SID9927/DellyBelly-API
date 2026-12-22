@@ -19,7 +19,7 @@ internal static class SqlQa
         Console.WriteLine("PASS " + message);
     }
 
-    public static async Task Run(bool runtimeOnly = false, bool phase3 = false, bool wishlistOnly = false)
+    public static async Task Run(bool runtimeOnly = false, bool phase3 = false, bool wishlistOnly = false, bool reliability = false)
     {
         // There is deliberately no argument, environment or configuration for a server or database.
         var name = "DellyQA" + Guid.NewGuid().ToString("N")[..15];
@@ -42,7 +42,8 @@ internal static class SqlQa
                 server.InitialCatalog = name;
                 try
                 {
-                    if (wishlistOnly) await WishlistLocks(server.ConnectionString);
+                    if (reliability) await ReliabilitySql.Run(server.ConnectionString);
+                    else if (wishlistOnly) await WishlistLocks(server.ConnectionString);
                     else if (phase3) await Phase3.Run(server.ConnectionString);
                     else await Test(server.ConnectionString, runtimeOnly);
                 }
