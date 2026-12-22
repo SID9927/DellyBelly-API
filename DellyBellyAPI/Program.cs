@@ -90,6 +90,7 @@ TrustedForwarding.Apply(app, builder.Configuration["Limits:TrustedProxy"]);
 EmailTemplateHelper.SupportEmail = builder.Configuration["App:SupportEmail"] ?? "5065sid@gmail.com";
 EmailTemplateHelper.SupportPhone = builder.Configuration["App:SupportPhone"] ?? "+91 9927-666062";
 
+app.UseMiddleware<ApiHeaders>();
 app.UseRouting();
 app.UseBrowserCors();
 

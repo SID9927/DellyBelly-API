@@ -22,7 +22,7 @@ namespace DellyBelly.Application.Services
             // Only pull the fast header properties from the SQL database. 
             // DO NOT pull the 'Data' blob into memory here to avoid massive server hang.
             var headers = await _context.Galleries
-                .Select(g => new { g.Id, g.FileName, g.ContentType, g.IsActive })
+                .Select(g => new { g.Id, g.FileName, g.ContentType, g.IsActive, g.UploadedAt })
                 .ToListAsync();
 
             return headers.Select(h => new Gallery 
@@ -30,6 +30,7 @@ namespace DellyBelly.Application.Services
                 Id = h.Id,
                 FileName = h.FileName,
                 ContentType = h.ContentType,
+                UploadedAt = h.UploadedAt,
                 IsActive = h.IsActive
             });
         }
