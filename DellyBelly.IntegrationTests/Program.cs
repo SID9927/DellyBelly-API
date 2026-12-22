@@ -122,6 +122,7 @@ if (qaDist != null)
     }).AllowAnonymous();
     app.MapFallbackToFile("index.html").AllowAnonymous();
 }
+app.UseMiddleware<ApiHeaders>();
 app.UseRouting();
 app.UseBrowserCors();
 app.UseMiddleware<RequestResponseLoggingMiddleware>();
@@ -496,6 +497,10 @@ foreach (var peer in new[] { "192.0.2.1", "192.0.2.2" })
 }
 using (var failure = await http.GetAsync("test-error"))
 {
+    Check(failure.Headers.GetValues("X-Content-Type-Options").Single() == "nosniff"
+        && failure.Headers.GetValues("X-Frame-Options").Single() == "DENY"
+        && failure.Headers.Contains("Content-Security-Policy")
+        && !failure.Headers.Contains("Strict-Transport-Security"), "API headers on HTTP error");
     var errorBody = await failure.Content.ReadAsStringAsync();
     Check((int)failure.StatusCode==500 && !errorBody.Contains("private fixture") &&
           errorBody.Contains(failure.Headers.GetValues("X-Correlation-ID").Single()), "safe error correlation");

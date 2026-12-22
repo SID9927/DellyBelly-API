@@ -63,7 +63,7 @@ namespace DellyBellyAPI.Controllers
                     p.IsRecommended, p.CategoryId,
                     Category = p.Category == null ? null : new { p.Category.Id, p.Category.Name },
                     Images = p.Images!.OrderBy(i => i.UploadedAt).ThenBy(i => i.Id)
-                        .Select(i => new { i.Id, i.FileName, i.ContentType }).ToList(),
+                        .Select(i => new { i.Id, i.FileName, i.ContentType, i.UploadedAt }).ToList(),
                     ProductIngredients = p.ProductIngredients!.OrderBy(link => link.IngredientId)
                         .Select(link => new
                         {

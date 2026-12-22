@@ -61,7 +61,7 @@ namespace DellyBelly.Application.Services
                 var imageMetas = await _context.Images
                     .AsNoTracking()
                     .Where(i => i.CategoryId.HasValue && catIds.Contains(i.CategoryId.Value) && i.Source == "Category")
-                    .Select(i => new { i.Id, CategoryId = i.CategoryId.GetValueOrDefault(), i.ContentType, i.FileName })
+                    .Select(i => new { i.Id, CategoryId = i.CategoryId.GetValueOrDefault(), i.ContentType, i.FileName, i.UploadedAt })
                     .ToListAsync();
 
                 var imgLookup = imageMetas.ToDictionary(i => i.CategoryId);
@@ -74,6 +74,7 @@ namespace DellyBelly.Application.Services
                             Id          = img.Id,
                             CategoryId  = img.CategoryId,
                             ContentType = img.ContentType,
+                            UploadedAt  = img.UploadedAt,
                             FileName    = img.FileName
                             // Data intentionally NOT loaded
                         };
