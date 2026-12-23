@@ -9,6 +9,7 @@ using System.Net.Http;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
 using System.Net.Mail;
+using System.Text.Json;
 using System.Threading.Tasks;
 using System.Collections.Generic;
 using System.Linq;
@@ -111,22 +112,28 @@ namespace DellyBelly.Application.Services
 
             using var response = await ResendHttpClient.SendAsync(request);
             if (response.IsSuccessStatusCode)
+            {
+                try
+                {
+                    using var doc = await JsonDocument.ParseAsync(await response.Content.ReadAsStreamAsync());
+                    if (doc.RootElement.TryGetProperty("id", out var idProp))
+                        Console.Error.WriteLine($"Email accepted status={(int)response.StatusCode} providerId={idProp.GetString()}");
+                }
+                catch { /* Keep acceptance intact if body cannot be parsed. */ }
                 return true;
+            }
 
-            Console.Error.WriteLine("Email operation failed.");
+            var status = (int)response.StatusCode;
+            Console.Error.WriteLine(status == 429
+                ? "Email rate limited by provider (HTTP 429)."
+                : $"Email rejected by provider (HTTP {status}).");
             return false;
         }
 
-        public async Task<int> SendBroadcastAsync(IEnumerable<string> toEmails, string subject, string body, string purpose)
+        public Task<int> SendBroadcastAsync(IEnumerable<string> toEmails, string subject, string body, string purpose)
         {
-            int successCount = 0;
-            foreach (var email in toEmails.Distinct(StringComparer.OrdinalIgnoreCase))
-            {
-                var success = await SendEmailAsync(email, subject, body, purpose);
-                if (success) successCount++;
-                await Task.Delay(100); 
-            }
-            return successCount;
+            // Never fall back to transactional /emails for newsletter broadcasts.
+            throw new NotSupportedException("Bulk broadcasts must use the Resend Broadcasts API via newsletter campaigns.");
         }
 
         public async Task LogEmailAsync(string recipient, string subject, string purpose, bool success)
@@ -151,21 +158,56 @@ namespace DellyBelly.Application.Services
             }
         }
 
-        public async Task<int> GetRemainingQuotaAsync()
+        public async Task<EmailQuotaStatus> GetQuotaStatusAsync()
         {
+            var dailyLimit = int.TryParse(_config["Email:DailyLimit"], out var d) ? Math.Max(0, d) : 100;
+            var monthlyLimit = int.TryParse(_config["Email:MonthlyLimit"], out var m) ? Math.Max(0, m) : 3000;
             try
             {
-                var today = DateTimeHelper.GetIndianTime().Date;
-                var sentTodayCount = await _context.EmailLogs
+                var nowIst = DateTimeHelper.GetIndianTime();
+                var today = nowIst.Date;
+                var monthStart = new DateTime(nowIst.Year, nowIst.Month, 1);
+
+                var sentToday = await _context.EmailLogs
+                    .AsNoTracking()
                     .Where(l => l.SentAt >= today && l.IsSuccess)
                     .CountAsync();
+                var sentThisMonth = await _context.EmailLogs
+                    .AsNoTracking()
+                    .Where(l => l.SentAt >= monthStart && l.IsSuccess)
+                    .CountAsync();
 
-                return Math.Max(0, 10000 - sentTodayCount); // Max quota depends on provider now
+                return new EmailQuotaStatus(
+                    Provider: "Resend",
+                    IsAvailable: true,
+                    ConfiguredDailyLimit: dailyLimit,
+                    ConfiguredMonthlyLimit: monthlyLimit,
+                    SentToday: sentToday,
+                    SentThisMonth: sentThisMonth,
+                    RemainingDaily: Math.Max(0, dailyLimit - sentToday),
+                    RemainingMonthly: Math.Max(0, monthlyLimit - sentThisMonth),
+                    Note: "Calculated from recorded successful sends in EmailLogs against configured Resend Free limits.");
             }
             catch
             {
-                return 10000;
+                // Fail closed: never invent remaining quota when tracking data is unavailable.
+                return new EmailQuotaStatus(
+                    Provider: "Resend",
+                    IsAvailable: false,
+                    ConfiguredDailyLimit: dailyLimit,
+                    ConfiguredMonthlyLimit: monthlyLimit,
+                    SentToday: null,
+                    SentThisMonth: null,
+                    RemainingDaily: null,
+                    RemainingMonthly: null,
+                    Note: "Usage unavailable because EmailLogs could not be queried.");
             }
+        }
+
+        public async Task<int> GetRemainingQuotaAsync()
+        {
+            var status = await GetQuotaStatusAsync();
+            return status.RemainingDaily ?? -1;
         }
 
         private SmtpClient GetSmtpClient()

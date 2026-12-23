@@ -32,10 +32,34 @@ namespace DellyBelly.Infrastructure.Data
         public DbSet<Feedback> Feedbacks { get; set; }
         public DbSet<FeedbackCategory> FeedbackCategories { get; set; }
         public DbSet<Wishlist> Wishlists { get; set; }
+        public DbSet<NewsletterCampaign> NewsletterCampaigns { get; set; }
+        public DbSet<ContactSyncOutbox> ContactSyncOutbox { get; set; }
 
         protected override void OnModelCreating(ModelBuilder modelBuilder)
         {
             modelBuilder.ApplyConfigurationsFromAssembly(typeof(ApplicationDbContext).Assembly);
+            modelBuilder.Entity<NewsletterCampaign>(entity =>
+            {
+                entity.ToTable("NewsletterCampaigns");
+                entity.HasKey(e => e.Id);
+                entity.Property(e => e.IdempotencyKey).HasMaxLength(128).IsRequired();
+                entity.Property(e => e.Subject).HasMaxLength(255).IsRequired();
+                entity.Property(e => e.Status).HasMaxLength(24).IsRequired();
+                entity.Property(e => e.ProviderBroadcastId).HasMaxLength(128);
+                entity.Property(e => e.LastErrorCategory).HasMaxLength(64);
+                entity.HasIndex(e => e.IdempotencyKey).IsUnique();
+            });
+            modelBuilder.Entity<ContactSyncOutbox>(entity =>
+            {
+                entity.ToTable("ContactSyncOutbox");
+                entity.HasKey(e => e.Id);
+                entity.Property(e => e.Email).HasMaxLength(320).IsRequired();
+                entity.Property(e => e.Action).HasMaxLength(24).IsRequired();
+                entity.Property(e => e.Status).HasMaxLength(24).IsRequired();
+                entity.Property(e => e.ProviderContactId).HasMaxLength(128);
+                entity.Property(e => e.LastErrorCategory).HasMaxLength(64);
+                entity.HasIndex(e => new { e.Status, e.NextAttemptAtUtc });
+            });
         }
     }
 }
