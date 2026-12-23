@@ -37,7 +37,7 @@ AuthSetup.Register(builder);
 builder.Services.AddHealthChecks();
 
 // ── Controllers & JSON ───────────────────────────────────────────────────────
-builder.Services.AddControllers()
+builder.Services.AddControllers(options => options.Filters.Add<UploadGuard>())
     .AddJsonOptions(x => x.JsonSerializerOptions.ReferenceHandler = ReferenceHandler.IgnoreCycles);
 
 builder.Services.AddEndpointsApiExplorer();
@@ -59,6 +59,10 @@ builder.Services.AddScoped<IFeedbackService, FeedbackService>();
 builder.Services.AddScoped<IWishlistService, WishlistService>();
 
 // ── Performance ───────────────────────────────────────────────────────────────
+builder.Services.AddSingleton<AttemptLimits>();
+builder.Services.AddSingleton<PhotoCache>();
+builder.Services.AddSingleton<OperationalLogs>();
+builder.Services.AddHostedService(sp => sp.GetRequiredService<OperationalLogs>());
 builder.Services.AddMemoryCache();
 builder.Services.AddResponseCompression(options => { options.EnableForHttps = true; });
 builder.Services.AddRateLimiter(options =>
@@ -70,7 +74,7 @@ builder.Services.AddRateLimiter(options =>
             {
                 AutoReplenishment = true,
                 PermitLimit = 1000,
-                QueueLimit = 100,
+                QueueLimit = 0,
                 Window = TimeSpan.FromMinutes(1)
             }));
     options.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
@@ -79,10 +83,14 @@ builder.Services.AddRateLimiter(options =>
 // ─────────────────────────────────────────────────────────────────────────────
 var app = builder.Build();
 
+// Only accept one forwarded hop from an explicitly configured immediate peer.
+TrustedForwarding.Apply(app, builder.Configuration["Limits:TrustedProxy"]);
+
 // ── Configure Static Helpers ──────────────────────────────────────────────────
 EmailTemplateHelper.SupportEmail = builder.Configuration["App:SupportEmail"] ?? "5065sid@gmail.com";
 EmailTemplateHelper.SupportPhone = builder.Configuration["App:SupportPhone"] ?? "+91 9927-666062";
 
+app.UseMiddleware<ApiHeaders>();
 app.UseRouting();
 app.UseBrowserCors();
 

@@ -89,7 +89,7 @@ namespace DellyBellyAPI.Controllers
                 return Forbid();
 
             using var stream = file.OpenReadStream();
-            var (webpBytes, fileName, contentType) = await ImageHelper.CreateWebPImageAsync(stream, file.FileName);
+            var (webpBytes, fileName, contentType) = await ImageHelper.CreateWebPImageAsync(stream, file.FileName, HttpContext.RequestAborted);
 
             var image = new ImageEntity
             {
@@ -115,12 +115,12 @@ namespace DellyBellyAPI.Controllers
                 .AsNoTracking()
                 .Where(i => i.CategoryId == id && i.Source == "Category")
                 .Select(i => new { i.Id, i.UploadedAt, i.ContentType, i.FileName })
-                .FirstOrDefaultAsync();
+                .FirstOrDefaultAsync(HttpContext.RequestAborted);
 
             if (metadata == null) return NotFound();
 
-            var etag = $"\"cat-{id}-{metadata.UploadedAt.Ticks}\"";
-            Response.Headers["Cache-Control"] = "public, max-age=86400, immutable";
+            var etag = $"\"cat-{id}-{metadata.Id}-{metadata.UploadedAt.Ticks}\"";
+            Response.Headers["Cache-Control"] = "public, no-cache";
             Response.Headers["ETag"] = etag;
 
             var requestETag = Request.Headers["If-None-Match"].ToString();
@@ -129,13 +129,12 @@ namespace DellyBellyAPI.Controllers
                 return StatusCode(304);
             }
 
-            var image = await _context.Images
-                .AsNoTracking()
-                .FirstOrDefaultAsync(i => i.Id == metadata.Id);
-
-            if (image?.Data == null) return NotFound();
-
-            return File(image.Data, image.ContentType, image.FileName);
+            var cache = HttpContext.RequestServices.GetRequiredService<PhotoCache>();
+            var data = await cache.Read(etag, () => _context.Images.AsNoTracking()
+                .Where(i => i.Id == metadata.Id && i.CategoryId == id && i.UploadedAt == metadata.UploadedAt)
+                .Select(i => i.Data).FirstOrDefaultAsync(HttpContext.RequestAborted));
+            if (data == null) return NotFound();
+            return File(data, metadata.ContentType, metadata.FileName);
         }
 
         [HttpPut("{id}/update-photo")]
@@ -146,7 +145,7 @@ namespace DellyBellyAPI.Controllers
             if (category == null) return NotFound();
 
             using var stream = file.OpenReadStream();
-            var (webpBytes, fileName, contentType) = await ImageHelper.CreateWebPImageAsync(stream, file.FileName);
+            var (webpBytes, fileName, contentType) = await ImageHelper.CreateWebPImageAsync(stream, file.FileName, HttpContext.RequestAborted);
 
             // If category already has an image, replace it
             if (category.Image != null)

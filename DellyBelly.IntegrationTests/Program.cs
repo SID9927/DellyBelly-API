@@ -21,6 +21,11 @@ if (args is ["--otp-restart", var folder, var operation])
     if (result != (operation != "replay")) throw new Exception("Unexpected OTP restart result");
     return;
 }
+if (args is ["--reliability-qa"])
+{
+    await SqlQa.Run(reliability: true);
+    return;
+}
 if (args is ["--wishlist-qa"])
 {
     await SqlQa.Run(wishlistOnly: true);
@@ -68,6 +73,10 @@ b.WebHost.UseUrls("http://127.0.0.1:0");
 var dataRoot = new Microsoft.EntityFrameworkCore.Storage.InMemoryDatabaseRoot();
 b.Services.AddDbContext<ApplicationDbContext>(o => o.UseInMemoryDatabase("local", dataRoot));
 b.Services.AddCors(options => options.AddPolicy(BrowserCors.Policy, BrowserCors.ForEnvironment("Staging")));
+b.Services.AddSingleton<AttemptLimits>();
+b.Services.AddSingleton<PhotoCache>();
+b.Services.AddSingleton<OperationalLogs>();
+b.Services.AddHostedService(sp => sp.GetRequiredService<OperationalLogs>());
 b.Services.AddMemoryCache();
 b.Services.AddSingleton<IEmailService, FakeMail>();
 b.Services.AddScoped<IEmployeeService, EmployeeService>();
@@ -78,7 +87,7 @@ b.Services.AddScoped<ICustomerService, CustomerService>();
 b.Services.AddScoped<IFeedbackService, FeedbackService>();
 b.Services.AddScoped<IWishlistService, WishlistService>();
 b.Services.AddScoped<IGalleryService, GalleryService>();
-b.Services.AddControllers().AddJsonOptions(x => x.JsonSerializerOptions.ReferenceHandler = System.Text.Json.Serialization.ReferenceHandler.IgnoreCycles).AddApplicationPart(typeof(Access).Assembly);
+b.Services.AddControllers(options => options.Filters.Add<UploadGuard>()).AddJsonOptions(x => x.JsonSerializerOptions.ReferenceHandler = System.Text.Json.Serialization.ReferenceHandler.IgnoreCycles).AddApplicationPart(typeof(Access).Assembly);
 AuthSetup.Register(b);
 b.Services.AddSingleton<IGoogleIdentity, TestGoogle>();
 b.Services.AddSingleton<IGrantStore, TestGrantStore>();
@@ -113,12 +122,14 @@ if (qaDist != null)
     }).AllowAnonymous();
     app.MapFallbackToFile("index.html").AllowAnonymous();
 }
+app.UseMiddleware<ApiHeaders>();
 app.UseRouting();
 app.UseBrowserCors();
 app.UseMiddleware<RequestResponseLoggingMiddleware>();
 app.UseAuthentication();
 app.UseAuthorization();
 app.MapControllers();
+app.MapGet("/api/test-error", () => Task.FromException(new InvalidOperationException("private fixture"))).AllowAnonymous();
 await app.StartAsync();
 using var scope = app.Services.CreateScope();
 var db = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
@@ -231,6 +242,7 @@ IHost NewInstance()
     var services = host.Services;
     services.AddSingleton<IConfiguration>(b.Configuration);
     services.AddMemoryCache();
+    services.AddSingleton<AttemptLimits>();
     services.AddSingleton<MailboxChallenges>();
     services.AddSingleton<IEmailService, FakeMail>();
     services.AddSingleton<IGoogleIdentity, TestGoogle>();
@@ -472,16 +484,77 @@ await Call("GET","auth/me",401,manager);
 Check((await scope.ServiceProvider.GetRequiredService<IGrantStore>().Read(2)).Extras.Length == 0, "role change cleared extras");
 await Call("PUT","admin-users/4",403,super,changes);
 await Call("DELETE","admin-users/4",403,super);
+foreach (var peer in new[] { "192.0.2.1", "192.0.2.2" })
+{
+    var pipeline = new ApplicationBuilder(app.Services);
+    TrustedForwarding.Apply(pipeline, "192.0.2.1");
+    pipeline.Run(_ => Task.CompletedTask);
+    var ctx = new DefaultHttpContext { RequestServices = app.Services };
+    ctx.Connection.RemoteIpAddress = System.Net.IPAddress.Parse(peer);
+    ctx.Request.Headers["X-Forwarded-For"] = "203.0.113.99, 203.0.113.10";
+    await pipeline.Build()(ctx);
+    Check(ctx.Connection.RemoteIpAddress?.ToString() == (peer == "192.0.2.1" ? "203.0.113.10" : peer), "proxy hop");
+}
+using (var failure = await http.GetAsync("test-error"))
+{
+    Check(failure.Headers.GetValues("X-Content-Type-Options").Single() == "nosniff"
+        && failure.Headers.GetValues("X-Frame-Options").Single() == "DENY"
+        && failure.Headers.Contains("Content-Security-Policy")
+        && !failure.Headers.Contains("Strict-Transport-Security"), "API headers on HTTP error");
+    var errorBody = await failure.Content.ReadAsStringAsync();
+    Check((int)failure.StatusCode==500 && !errorBody.Contains("private fixture") &&
+          errorBody.Contains(failure.Headers.GetValues("X-Correlation-ID").Single()), "safe error correlation");
+}
+for (int i=0;i<6;i++)
+{
+    http.DefaultRequestHeaders.Remove("X-Forwarded-For");
+    http.DefaultRequestHeaders.Add("X-Forwarded-For", "192.0.2." + i);
+    await Call("POST","contact/send",i<5?200:429,null,new {fullName="Tester",email="test@example.com",message="Fixture"});
+}
+http.DefaultRequestHeaders.Remove("X-Forwarded-For");
+var photo = new ImageEntity { ProductId=1, Source="Product", ContentType="image/webp", FileName="qa.webp", Data=[1,2,3] };
+db.Images.Add(photo);
+await db.SaveChangesAsync();
+var uri = $"products/1/photo/{photo.Id}";
+using (var firstPhoto = await http.GetAsync(uri))
+{
+    http.DefaultRequestHeaders.IfNoneMatch.ParseAdd(firstPhoto.Headers.ETag?.ToString() ?? "missing");
+    using var cached = await http.GetAsync(uri);
+    Check((int)cached.StatusCode==304, "unchanged image validated");
+    photo.UploadedAt=photo.UploadedAt.AddSeconds(5);
+    photo.Data=[4,5,6];
+    await db.SaveChangesAsync();
+    Check((await http.GetByteArrayAsync(uri)).SequenceEqual(new byte[]{4,5,6}), "same-size photo invalidated");
+    http.DefaultRequestHeaders.IfNoneMatch.Clear();
+}
+var retryAccount = signup with { email = Email("delivery"), mobile = "1234567811", password = password };
+mail.FailDelivery = true;
+await Call("POST","customer-auth/register",200,null,retryAccount);
+Check(await db.Customers.AnyAsync(u => u.Email == retryAccount.email && u.OTP == null), "undelivered OTP released");
+mail.FailDelivery = false;
+await Call("POST","customer-auth/resend-otp",200,null,new { retryAccount.email });
+var delivered = await db.Customers.AsNoTracking().SingleAsync(u => u.Email == retryAccount.email);
+Check(delivered.OTP?.Length == 6, "immediate resend after delivery failure");
+for(int attempt=0;attempt<5;attempt++)
+    await Call("POST","customer-auth/verify-otp",400,null,new { retryAccount.email, otp="000000" });
+await Call("POST","customer-auth/verify-otp",400,null,new {retryAccount.email, delivered.OTP});
+Check(!await db.Customers.AnyAsync(u=>u.Email==retryAccount.email && u.IsEmailVerified),"exhausted OTP rejected");
+await ImageRegression.Run(http, super, Check);
+var unknown = new { email = "unknown@example.com", password = "Invalid12345!" };
+for (int i=0;i<6;i++) await Call("POST","customer-auth/login",i<5?401:429,null,unknown);
+for (int i=0;i<4;i++) await Call("POST","customer-auth/resend-otp",i<3?200:429,null,unknown);
 Check(!db.ApiLogs.Any(x => x.RequestBody != null || x.ResponseBody != null || x.QueryString != null) && db.ApiLogs.Any(), "metadata logging");
 await app.StopAsync();
 Console.WriteLine($"PASS {checks} assertions");
 
 sealed class FakeMail : IEmailService
 {
+    public bool FailDelivery;
     public bool Welcomed;
     public string Code = "";
     public Task<bool> SendEmailAsync(string to, string subject, string body, string purpose, bool html = true)
     {
+        if (FailDelivery) return Task.FromResult(false);
         if (purpose == "welcome") Welcomed = true;
         if (purpose == "otp_verification")
             Code = System.Text.RegularExpressions.Regex.Match(body, "otp-box.>([0-9]{6})<").Groups[1].Value;

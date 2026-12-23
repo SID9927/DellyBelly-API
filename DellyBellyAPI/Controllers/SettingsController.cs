@@ -24,10 +24,10 @@ namespace DellyBellyAPI.Controllers
         [AllowAnonymous]
         public async Task<IActionResult> Get()
         {
-            var settings = await _context.SiteSettings.FirstOrDefaultAsync();
+            var settings = await _context.SiteSettings.AsNoTracking().OrderBy(s => s.Id).FirstOrDefaultAsync(HttpContext.RequestAborted);
             if (settings == null)
             {
-                // Create default settings if not exists
+                // Return defaults without writing during an anonymous read
                 settings = new SiteSettings
                 {
                     StoreName = "Delly Belly Bakery",
@@ -44,8 +44,7 @@ namespace DellyBellyAPI.Controllers
                     AnnouncementText = "",
                     AnnouncementVisibility = "both"
                 };
-                _context.SiteSettings.Add(settings);
-                await _context.SaveChangesAsync();
+
             }
             return Ok(new {
                 settings.Id, settings.StoreName, settings.Tagline, settings.Email, settings.Phone,

@@ -38,7 +38,7 @@ namespace DellyBellyAPI.Controllers
                 .OrderByDescending(a => a.IsDefault)
                 .ThenByDescending(a => a.CreatedAt)
                 .Select(a => new CustomerAddressResponseDto(a.Id, a.Type, a.AddressText, a.IsDefault))
-                .ToListAsync();
+                .ToListAsync(HttpContext.RequestAborted);
 
             return Ok(addresses);
         }

@@ -26,9 +26,12 @@ namespace DellyBellyAPI.Controllers
         private readonly MailboxChallenges _challenges;
         private readonly IGoogleIdentity _google;
 
-        public CustomerAuthController(ApplicationDbContext db, IEmailService emailService, IConfiguration config, IMemoryCache cache, IGoogleIdentity google, MailboxChallenges challenges)
+        private readonly AttemptLimits _limits;
+
+        public CustomerAuthController(ApplicationDbContext db, IEmailService emailService, IConfiguration config, IMemoryCache cache, IGoogleIdentity google, MailboxChallenges challenges, AttemptLimits limits)
         {
             _db = db;
+            _limits = limits;
             _emailService = emailService;
             _config = config;
             _cache = cache;
@@ -40,11 +43,16 @@ namespace DellyBellyAPI.Controllers
         [AllowAnonymous]
         public async Task<IActionResult> Login([FromBody] CustomerLoginDto dto)
         {
+            var account = "Customer:" + dto.Email.Trim();
+            if (!_limits.Take("LoginIp", AttemptLimits.Client(HttpContext), 60, out var wait) ||
+                !_limits.Take("LoginFailures", account, 5, out wait))
+                return AttemptLimits.Reject(HttpContext, wait);
             var user = await _db.Customers
                 .FirstOrDefaultAsync(u => u.Email.ToLower() == dto.Email.ToLower());
 
-            if (user == null || string.IsNullOrEmpty(user.PasswordHash) || !BCrypt.Net.BCrypt.Verify(dto.Password, user.PasswordHash))
+            if (!_limits.PasswordMatches(dto.Password, user?.PasswordHash) || user == null)
                 return Unauthorized(new { message = "Invalid email or password." });
+            _limits.Clear("LoginFailures", account);
 
             if (!user.IsEmailVerified)
                 return Unauthorized(new { message = "Please verify your email before logging in." });
@@ -85,6 +93,8 @@ namespace DellyBellyAPI.Controllers
         {
             if (identity.OwnsMailbox) return null;
             var issue = string.IsNullOrEmpty(input);
+            if (issue && !_limits.Take("OtpRequests", "Customer:" + identity.Email, 3, out var wait))
+                return AttemptLimits.Reject(HttpContext, wait);
             var otp = issue ? RandomNumberGenerator.GetInt32(100000, 1000000).ToString() : input!;
             try
             {
@@ -118,8 +128,11 @@ namespace DellyBellyAPI.Controllers
             }
             else if (string.IsNullOrWhiteSpace(dto.Password))
                 return BadRequest(new { message = "A password is required for email signup." });
+            if (!social && !_limits.Take("OtpRequests", "Customer:" + email, 3, out var wait))
+                return AttemptLimits.Reject(HttpContext, wait);
+            var pending = Ok(new { message = "If registration is pending, check your inbox or use resend.", email = dto.Email.Trim() });
             if (await _db.Customers.AnyAsync(u => u.Email.ToLower() == email))
-                return Conflict(new { message = "An account with this email already exists." });
+                return social ? Conflict(new { message = "Please continue with Google sign-in." }) : pending;
             var otpCode = RandomNumberGenerator.GetInt32(100000, 1000000).ToString();
             string fullName = dto.FirstName.Trim() + (string.IsNullOrWhiteSpace(dto.LastName) ? "" : " " + dto.LastName.Trim());
 
@@ -139,7 +152,11 @@ namespace DellyBellyAPI.Controllers
             };
 
             _db.Customers.Add(user);
-            await _db.SaveChangesAsync();
+            try { await _db.SaveChangesAsync(); }
+            catch (DbUpdateException ex) when (!social && ex.InnerException is Microsoft.Data.SqlClient.SqlException { Number: 2601 or 2627 })
+            {
+                return pending;
+            }
 
             if (social)
             {
@@ -153,14 +170,27 @@ namespace DellyBellyAPI.Controllers
                 return Ok(BuildResponse(user));
             }
 
-            await _emailService.SendEmailAsync(
+            if (!await _emailService.SendEmailAsync(
                 user.Email,
                 "Verify Your Delly Belly Account",
                 EmailTemplateHelper.GetOtpVerificationTemplate(user.FullName, otpCode),
                 "otp_verification"
-            );
+            ))
+            {
+                // Release only the undelivered challenge. Never clear a newer concurrent resend.
+                if (_db.Database.IsRelational())
+                    await _db.Customers.Where(u => u.Id == user.Id && u.OTP == otpCode && u.OTPExpiry == user.OTPExpiry)
+                        .ExecuteUpdateAsync(set => set.SetProperty(u => u.OTP, (string?)null)
+                            .SetProperty(u => u.OTPExpiry, (DateTime?)null));
+                else
+                {
+                    user.OTP = null;
+                    user.OTPExpiry = null;
+                    await _db.SaveChangesAsync();
+                }
+            }
 
-            return Ok(new { message = "Account created successfully. Please check your email for the verification code.", email = user.Email });
+            return pending;
         }
 
         [HttpPost("verify-otp")]
@@ -169,18 +199,28 @@ namespace DellyBellyAPI.Controllers
         public async Task<IActionResult> VerifyOtp([FromBody] VerifyOtpDto dto)
         {
             var user = await _db.Customers.FirstOrDefaultAsync(u => u.Email.ToLower() == dto.Email.ToLower());
-            if (user == null) return NotFound(new { message = "User not found." });
-
-            if (user.IsEmailVerified) return BadRequest(new { message = "Email is already verified. You can sign in." });
-
-            if (string.IsNullOrWhiteSpace(dto.OTP) || user.OTPExpiry == null || user.OTP != dto.OTP || user.OTPExpiry < DateTimeHelper.GetIndianTime())
-                return BadRequest(new { message = "Invalid or expired OTP." });
-
-            user.IsEmailVerified = true;
-            user.OTP = null;
-            user.OTPExpiry = null;
-            await _db.SaveChangesAsync();
-
+            var invalid = BadRequest(new { message = "Invalid or expired OTP." });
+            if (user == null || user.IsEmailVerified || user.OTPExpiry == null || string.IsNullOrEmpty(user.OTP))
+                return invalid;
+            var challenge = $"Customer:{user.Id}:{user.OTPExpiry.Value.Ticks}:{user.OTP}";
+            if (!_limits.Take("Verify", challenge, 5, out _)) return invalid;
+            var now = DateTimeHelper.GetIndianTime();
+            if (user.OTP != dto.OTP || user.OTPExpiry <= now) return invalid;
+            if (_db.Database.IsRelational())
+            {
+                var affected = await _db.Customers.Where(u => u.Id == user.Id && u.Email == user.Email &&
+                    !u.IsEmailVerified && u.OTP == dto.OTP && u.OTPExpiry == user.OTPExpiry && u.OTPExpiry > now)
+                    .ExecuteUpdateAsync(set => set.SetProperty(u => u.IsEmailVerified, true)
+                        .SetProperty(u => u.OTP, (string?)null).SetProperty(u => u.OTPExpiry, (DateTime?)null));
+                if (affected != 1) return invalid;
+            }
+            else
+            {
+                user.IsEmailVerified = true;
+                user.OTP = null;
+                user.OTPExpiry = null;
+                await _db.SaveChangesAsync();
+            }
             return Ok(new { message = "Email verified successfully. You can now sign in." });
         }
 
@@ -189,58 +229,110 @@ namespace DellyBellyAPI.Controllers
         [AllowAnonymous]
         public async Task<IActionResult> ResendOtp([FromBody] ResendOtpDto dto)
         {
+            if (!_limits.Take("OtpRequests", "Customer:" + dto.Email.Trim(), 3, out var wait))
+                return AttemptLimits.Reject(HttpContext, wait);
+            var accepted = Ok(new { message = "If verification is pending, check your inbox or retry later." });
             var user = await _db.Customers.FirstOrDefaultAsync(u => u.Email.ToLower() == dto.Email.ToLower());
-            if (user == null) return NotFound(new { message = "User not found." });
-
-            if (user.IsEmailVerified) return BadRequest(new { message = "Email is already verified. You can sign in." });
-
+            if (user == null || user.IsEmailVerified) return accepted;
+            if (user.OTPExpiry > DateTimeHelper.GetIndianTime().AddMinutes(9.5)) return accepted;
             var otpCode = RandomNumberGenerator.GetInt32(100000, 1000000).ToString();
-            user.OTP = otpCode;
-            user.OTPExpiry = DateTimeHelper.GetIndianTime().AddMinutes(10);
-            await _db.SaveChangesAsync();
+            var until = DateTimeHelper.GetIndianTime().AddMinutes(10);
+            if (_db.Database.IsRelational())
+            {
+                var updated = await _db.Customers.Where(u => u.Id == user.Id && u.Email == user.Email &&
+                    !u.IsEmailVerified && u.OTP == user.OTP && u.OTPExpiry == user.OTPExpiry)
+                    .ExecuteUpdateAsync(set => set.SetProperty(u => u.OTP, otpCode).SetProperty(u => u.OTPExpiry, until));
+                if (updated != 1) return accepted;
+            }
+            else
+            {
+                user.OTP = otpCode;
+                user.OTPExpiry = until;
+                await _db.SaveChangesAsync();
+            }
 
-            await _emailService.SendEmailAsync(
+            if (!await _emailService.SendEmailAsync(
                 user.Email,
                 "Verify Your Delly Belly Account",
                 EmailTemplateHelper.GetOtpVerificationTemplate(user.FullName, otpCode),
                 "otp_verification"
-            );
+            ))
+            {
+                // Release only the undelivered challenge. Never clear a newer concurrent resend.
+                if (_db.Database.IsRelational())
+                    await _db.Customers.Where(u => u.Id == user.Id && u.OTP == otpCode && u.OTPExpiry == until)
+                        .ExecuteUpdateAsync(set => set.SetProperty(u => u.OTP, (string?)null)
+                            .SetProperty(u => u.OTPExpiry, (DateTime?)null));
+                else
+                {
+                    user.OTP = null;
+                    user.OTPExpiry = null;
+                    await _db.SaveChangesAsync();
+                }
+            }
 
-            return Ok(new { message = "A new verification code has been sent to your email." });
+            return accepted;
         }
 
         [HttpPost("check-email")]
         [AllowAnonymous]
-        public async Task<IActionResult> CheckEmail([FromBody] CheckEmailDto dto)
-        {
-            var exists = await _db.Customers.AnyAsync(u => u.Email.ToLower() == dto.Email.ToLower());
-            return Ok(new EmailCheckResponseDto(exists));
-        }
+        // Legacy clients used this flag to decide whether to submit the reset request.
+        // Always let them proceed. Only the mailbox owner can complete recovery.
+        public IActionResult CheckEmail([FromBody] CheckEmailDto dto) => Ok(new EmailCheckResponseDto(true));
 
         [HttpPost("forgot-password")]
         [Microsoft.AspNetCore.RateLimiting.EnableRateLimiting("verification")]
         [AllowAnonymous]
         public async Task<IActionResult> ForgotPassword([FromBody] ForgotPasswordDto dto)
         {
+            if (!_limits.Take("ResetRequests", "Customer:" + dto.Email.Trim(), 3, out var wait))
+                return AttemptLimits.Reject(HttpContext, wait);
             var user = await _db.Customers
                 .FirstOrDefaultAsync(u => u.Email.ToLower() == dto.Email.ToLower());
 
             if (user == null)
                 return Ok(new { message = "If an account exists, a reset link has been sent." });
 
+            var accepted = Ok(new { message = "If an account exists, a reset link has been sent." });
+            if (user.PasswordResetTokenExpiry > DateTimeHelper.GetIndianTime().AddMinutes(14.5)) return accepted;
             var token = Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
-            user.PasswordResetToken = token;
-            user.PasswordResetTokenExpiry = DateTimeHelper.GetIndianTime().AddMinutes(15);
-            await _db.SaveChangesAsync();
+            var until = DateTimeHelper.GetIndianTime().AddMinutes(15);
+            if (_db.Database.IsRelational())
+            {
+                var updated = await _db.Customers.Where(u => u.Id == user.Id && u.Email == user.Email &&
+                    u.PasswordResetToken == user.PasswordResetToken && u.PasswordHash == user.PasswordHash)
+                    .ExecuteUpdateAsync(set => set.SetProperty(u => u.PasswordResetToken, token)
+                        .SetProperty(u => u.PasswordResetTokenExpiry, until));
+                if (updated != 1) return accepted;
+            }
+            else
+            {
+                user.PasswordResetToken = token;
+                user.PasswordResetTokenExpiry = until;
+                await _db.SaveChangesAsync();
+            }
 
             var resetUrl = $"{_config["App:FrontendUrl"]}/reset-password?token={token}";
 
-            await _emailService.SendEmailAsync(
+            if (!await _emailService.SendEmailAsync(
                 user.Email,
                 "Reset Your Delly Belly Password",
                 EmailTemplateHelper.GetPasswordResetTemplate(user.FullName, resetUrl, 15, "Customer Portal"),
                 "password_reset"
-            );
+            ))
+            {
+                // Release only the undelivered challenge. Never clear a newer concurrent resend.
+                if (_db.Database.IsRelational())
+                    await _db.Customers.Where(u => u.Id == user.Id && u.PasswordResetToken == token && u.PasswordResetTokenExpiry == until)
+                        .ExecuteUpdateAsync(set => set.SetProperty(u => u.PasswordResetToken, (string?)null)
+                            .SetProperty(u => u.PasswordResetTokenExpiry, (DateTime?)null));
+                else
+                {
+                    user.PasswordResetToken = null;
+                    user.PasswordResetTokenExpiry = null;
+                    await _db.SaveChangesAsync();
+                }
+            }
 
             return Ok(new { message = "If an account exists, a reset link has been sent." });
         }
@@ -252,18 +344,34 @@ namespace DellyBellyAPI.Controllers
             var nowIst = DateTimeHelper.GetIndianTime();
 
             var user = await _db.Customers.FirstOrDefaultAsync(u =>
-                u.PasswordResetToken == dto.Token &&
+                u.PasswordResetToken != null && u.PasswordResetToken == dto.Token &&
                 u.PasswordResetTokenExpiry > nowIst);
 
             if (user == null)
                 return BadRequest(new { message = "Reset link is invalid or has expired." });
 
-            user.PasswordHash = BCrypt.Net.BCrypt.HashPassword(dto.NewPassword);
-            user.PasswordResetToken = null;
-            user.PasswordResetTokenExpiry = null;
-            user.UpdatedAt = DateTimeHelper.GetIndianTime();
-            user.UpdatedBy = user.FullName;
-            await _db.SaveChangesAsync();
+            var newHash = BCrypt.Net.BCrypt.HashPassword(dto.NewPassword);
+            if (_db.Database.IsRelational())
+            {
+                var now = DateTimeHelper.GetIndianTime();
+                var affected = await _db.Customers.Where(u => u.Id == user.Id && u.Email == user.Email &&
+                    u.PasswordResetToken == dto.Token && u.PasswordResetTokenExpiry > now)
+                    .ExecuteUpdateAsync(set => set.SetProperty(u => u.PasswordHash, newHash)
+                        .SetProperty(u => u.UpdatedAt, nowIst).SetProperty(u => u.UpdatedBy, user.FullName)
+                        .SetProperty(u => u.PasswordResetToken, (string?)null)
+                        .SetProperty(u => u.PasswordResetTokenExpiry, (DateTime?)null));
+                if (affected != 1) return BadRequest(new { message = "Reset link is invalid or has expired." });
+            }
+            else
+            {
+                user.PasswordHash = newHash;
+                user.PasswordResetToken = null;
+                user.PasswordResetTokenExpiry = null;
+                user.UpdatedAt = DateTimeHelper.GetIndianTime();
+                user.UpdatedBy = user.FullName;
+                await _db.SaveChangesAsync();
+            }
+            _limits.Clear("LoginFailures", "Customer:" + user.Email);
 
             await _emailService.SendEmailAsync(
                 user.Email,
