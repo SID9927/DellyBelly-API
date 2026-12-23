@@ -17,5 +17,6 @@ namespace DellyBelly.Application.Interfaces
         // Quota Tracking
         Task LogEmailAsync(string recipient, string subject, string purpose, bool success);
         Task<int> GetRemainingQuotaAsync();
+        Task<EmailQuotaStatus> GetQuotaStatusAsync();
     }
 }

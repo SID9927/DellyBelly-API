@@ -21,6 +21,16 @@ if (args is ["--otp-restart", var folder, var operation])
     if (result != (operation != "replay")) throw new Exception("Unexpected OTP restart result");
     return;
 }
+if (args is ["--phase4d-sql"])
+{
+    await Phase4D.RunSql();
+    return;
+}
+if (args is ["--phase4d"])
+{
+    await Phase4D.Run();
+    return;
+}
 if (args is ["--reliability-qa"])
 {
     await SqlQa.Run(reliability: true);
@@ -79,6 +89,7 @@ b.Services.AddSingleton<OperationalLogs>();
 b.Services.AddHostedService(sp => sp.GetRequiredService<OperationalLogs>());
 b.Services.AddMemoryCache();
 b.Services.AddSingleton<IEmailService, FakeMail>();
+b.Services.AddSingleton<IResendMarketingClient, FakeMarketing>();
 b.Services.AddScoped<IEmployeeService, EmployeeService>();
 b.Services.AddScoped<IProductService, ProductService>();
 b.Services.AddScoped<ICategoryService, CategoryService>();
@@ -563,6 +574,28 @@ sealed class FakeMail : IEmailService
     public Task<int> SendBroadcastAsync(IEnumerable<string> to, string subject, string body, string purpose) => throw new NotSupportedException();
     public Task LogEmailAsync(string recipient, string subject, string purpose, bool success) => Task.CompletedTask;
     public Task<int> GetRemainingQuotaAsync() => Task.FromResult(1);
+    public Task<EmailQuotaStatus> GetQuotaStatusAsync() => Task.FromResult(
+        new EmailQuotaStatus("Resend", true, 100, 3000, 0, 0, 100, 3000, "test fixture"));
+}
+
+sealed class FakeMarketing : IResendMarketingClient
+{
+    public bool IsEnabled { get; set; }
+    public string SegmentId { get; set; } = "seg_test";
+    public int MaxContacts { get; set; } = 1000;
+    public int Calls { get; set; }
+    public bool FailAmbiguous { get; set; }
+    public string NextStatus { get; set; } = "sent";
+    public Task<MarketingResult> UpsertContactAsync(string email, bool unsubscribed, string key, CancellationToken c)
+    { Calls++; return Task.FromResult(new MarketingResult(!FailAmbiguous, FailAmbiguous, "cnt_1", null, FailAmbiguous ? "Timeout" : null, FailAmbiguous ? 0 : 200)); }
+    public Task<MarketingResult> CreateBroadcastAsync(BroadcastScheduleRequest r, CancellationToken c)
+    { Calls++; return Task.FromResult(new MarketingResult(!FailAmbiguous, FailAmbiguous, "bc_1", r.ScheduledAtUtc.HasValue ? "scheduled" : "draft", FailAmbiguous ? "Timeout" : null, FailAmbiguous ? 0 : 201)); }
+    public Task<MarketingResult> SendBroadcastAsync(string id, string key, CancellationToken c)
+    { Calls++; return Task.FromResult(new MarketingResult(!FailAmbiguous, FailAmbiguous, id, "sent", FailAmbiguous ? "Timeout" : null, FailAmbiguous ? 0 : 200)); }
+    public Task<MarketingResult> CancelBroadcastAsync(string id, CancellationToken c)
+    { Calls++; return Task.FromResult(new MarketingResult(true, false, id, "draft", null, 200)); }
+    public Task<MarketingResult> GetBroadcastAsync(string id, CancellationToken c)
+    { Calls++; return Task.FromResult(new MarketingResult(true, false, id, NextStatus, null, 200)); }
 }
 
 sealed class TestGoogle : IGoogleIdentity
