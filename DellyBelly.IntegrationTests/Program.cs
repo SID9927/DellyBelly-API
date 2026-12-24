@@ -21,6 +21,16 @@ if (args is ["--otp-restart", var folder, var operation])
     if (result != (operation != "replay")) throw new Exception("Unexpected OTP restart result");
     return;
 }
+if (args is ["--phase4d-builder-sql"])
+{
+    await Phase4DBuilder.RunSql();
+    return;
+}
+if (args is ["--phase4d-builder"])
+{
+    await Phase4DBuilder.Run();
+    return;
+}
 if (args is ["--phase4d-sql"])
 {
     await Phase4D.RunSql();
