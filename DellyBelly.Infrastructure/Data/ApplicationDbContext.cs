@@ -34,6 +34,7 @@ namespace DellyBelly.Infrastructure.Data
         public DbSet<Wishlist> Wishlists { get; set; }
         public DbSet<NewsletterCampaign> NewsletterCampaigns { get; set; }
         public DbSet<ContactSyncOutbox> ContactSyncOutbox { get; set; }
+        public DbSet<NewsletterTemplate> NewsletterTemplates { get; set; }
 
         protected override void OnModelCreating(ModelBuilder modelBuilder)
         {
@@ -44,10 +45,25 @@ namespace DellyBelly.Infrastructure.Data
                 entity.HasKey(e => e.Id);
                 entity.Property(e => e.IdempotencyKey).HasMaxLength(128).IsRequired();
                 entity.Property(e => e.Subject).HasMaxLength(255).IsRequired();
+                entity.Property(e => e.PreviewText).HasMaxLength(180);
+                entity.Property(e => e.TemplateKey).HasMaxLength(64);
                 entity.Property(e => e.Status).HasMaxLength(24).IsRequired();
+                entity.Property(e => e.IsArchived).HasDefaultValue(false);
                 entity.Property(e => e.ProviderBroadcastId).HasMaxLength(128);
                 entity.Property(e => e.LastErrorCategory).HasMaxLength(64);
+                entity.Property(e => e.RowVersion).IsRowVersion();
                 entity.HasIndex(e => e.IdempotencyKey).IsUnique();
+            });
+            modelBuilder.Entity<NewsletterTemplate>(entity =>
+            {
+                entity.ToTable("NewsletterTemplates");
+                entity.HasKey(e => e.Id);
+                entity.Property(e => e.Name).HasMaxLength(120).IsRequired();
+                entity.Property(e => e.Category).HasMaxLength(64).IsRequired();
+                entity.Property(e => e.Description).HasMaxLength(255);
+                entity.Property(e => e.IsSystem).HasDefaultValue(false);
+                entity.Property(e => e.IsArchived).HasDefaultValue(false);
+                entity.Property(e => e.RowVersion).IsRowVersion();
             });
             modelBuilder.Entity<ContactSyncOutbox>(entity =>
             {

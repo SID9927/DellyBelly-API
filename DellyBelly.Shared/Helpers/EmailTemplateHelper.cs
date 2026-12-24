@@ -7,62 +7,71 @@ namespace DellyBelly.Shared.Helpers
     public static class EmailTemplateHelper
     {
         public static string SupportEmail { get; set; } = "5065sid@gmail.com";
-        public static string SupportPhone { get; set; } = "+91 9927-666062";
+        public static string SupportPhone { get; set; } = "+91 97594 32448";
         private const string PrimaryColor = "#1C1007"; // Chocolate
         private const string SecondaryColor = "#D4AF37"; // Gold
         private const string BackgroundColor = "#FDFBF7"; // Cream
         private const string AccentColor = "#d2691e"; // Orange-ish
 
-        public static string GetNewsletterTemplate(string content, string subject)
+        public static string GetNewsletterTemplate(string content, string subject, string? previewText = null)
         {
-            return $@"
-            <!DOCTYPE html>
-            <html lang='en'>
-            <head>
-                <meta charset='UTF-8'>
-                <meta name='viewport' content='width=device-width, initial-scale=1.0'>
-                <title>{subject}</title>
-                <style>
-                    body {{ font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; background-color: {BackgroundColor}; margin: 0; padding: 0; color: {PrimaryColor}; }}
-                    .container {{ max-width: 600px; margin: 40px auto; background-color: #ffffff; border-radius: 24px; overflow: hidden; box-shadow: 0 10px 30px rgba(28, 16, 7, 0.05); border: 1px solid #f0e6d2; }}
-                    .header {{ background-color: {PrimaryColor}; padding: 40px 20px; text-align: center; }}
-                    .header h1 {{ color: {SecondaryColor}; margin: 0; font-size: 28px; font-weight: 900; letter-spacing: 2px; text-transform: uppercase; }}
-                    .hero {{ background: linear-gradient(135deg, {PrimaryColor} 0%, #2d1b18 100%); padding: 30px 20px; text-align: center; color: #ffffff; }}
-                    .hero p {{ margin: 0; font-size: 14px; opacity: 0.8; letter-spacing: 1px; text-transform: uppercase; }}
-                    .content {{ padding: 50px 40px; line-height: 1.8; font-size: 16px; color: #3e2616; }}
-                    .content h2 {{ color: {PrimaryColor}; margin-top: 0; font-size: 24px; font-weight: 800; }}
-                    .footer {{ background-color: #f8f5f0; padding: 40px 20px; text-align: center; font-size: 12px; color: #a18e80; border-top: 1px solid #eeebe3; }}
-                    .footer p {{ margin: 5px 0; }}
-                    .button {{ display: inline-block; padding: 16px 32px; background-color: {PrimaryColor}; color: {SecondaryColor} !important; text-decoration: none; border-radius: 12px; font-weight: 900; font-size: 12px; text-transform: uppercase; letter-spacing: 2px; margin-top: 30px; box-shadow: 0 5px 15px rgba(28, 16, 7, 0.2); transition: transform 0.3s; }}
-                    .divider {{ height: 2px; width: 60px; background-color: {SecondaryColor}; margin: 20px auto; border: none; }}
-                    .brand-tag {{ font-weight: bold; color: {SecondaryColor}; }}
-                </style>
-            </head>
-            <body>
-                <div class='container'>
-                    <div class='header'>
-                        <h1>DELLY BELLY</h1>
-                    </div>
-                    <div class='hero'>
-                        <p>Premium Fresh Bakes</p>
-                        <div class='divider'></div>
-                        <h2 style='color: white; margin: 10px 0;'>{subject}</h2>
-                    </div>
-                    <div class='content'>
-                        {content}
-                    </div>
-                    <div class='footer'>
-                        <p className='brand-tag' style='font-size: 14px; margin-bottom: 20px;'>STAY SWEET.</p>
-                        <p>Delly Belly Bakery & Cake Shop</p>
-                        <p>Bhopa Road & Jansath Road, Muzaffarnagar</p>
-                        <p>Contact: {SupportPhone} | {SupportEmail}</p>
-                        <div style='margin-top: 25px;'>
-                            <a href='#' style='color: #a18e80; text-decoration: underline;'>Unsubscribe from this list</a>
-                        </div>
-                    </div>
-                </div>
-            </body>
-            </html>";
+            var safeSubject = System.Net.WebUtility.HtmlEncode(subject ?? "Delly Belly Updates");
+            var safePreheader = System.Net.WebUtility.HtmlEncode(previewText ?? subject ?? "Fresh bakes & offers from Delly Belly Bakery.");
+            var sanitizedContent = HtmlSanitizerHelper.SanitizeEmailHtml(content);
+
+            // If the visual builder already generated a full HTML document, avoid double-wrapping.
+            if (sanitizedContent.Contains("<!DOCTYPE html", StringComparison.OrdinalIgnoreCase)
+                || sanitizedContent.Contains("<html", StringComparison.OrdinalIgnoreCase))
+            {
+                return sanitizedContent;
+            }
+
+            return $@"<!DOCTYPE html>
+<html lang=""en"">
+<head>
+    <meta charset=""UTF-8"">
+    <meta name=""viewport"" content=""width=device-width, initial-scale=1.0"">
+    <title>{safeSubject}</title>
+</head>
+<body style=""margin:0;padding:0;background-color:{BackgroundColor};font-family:'Segoe UI',Helvetica,Arial,sans-serif;color:{PrimaryColor};-webkit-text-size-adjust:100%;"">
+    <span style=""display:none;max-height:0;overflow:hidden;mso-hide:all;font-size:1px;line-height:1px;color:{BackgroundColor};"">{safePreheader}</span>
+    <table role=""presentation"" width=""100%"" cellspacing=""0"" cellpadding=""0"" border=""0"" style=""background-color:{BackgroundColor};padding:24px 12px;"">
+        <tr>
+            <td align=""center"">
+                <table role=""presentation"" width=""600"" cellspacing=""0"" cellpadding=""0"" border=""0"" style=""width:100%;max-width:600px;background-color:#ffffff;border-radius:16px;overflow:hidden;border:1px solid #f0e6d2;"">
+                    <tr>
+                        <td align=""center"" style=""background-color:{PrimaryColor};padding:28px 20px;"">
+                            <div style=""color:{SecondaryColor};font-size:24px;font-weight:900;letter-spacing:3px;text-transform:uppercase;"">DELLY BELLY</div>
+                            <div style=""color:#FDFBF7;font-size:11px;letter-spacing:2px;text-transform:uppercase;margin-top:6px;opacity:0.85;"">Artisan Bakery &amp; Cake Shop</div>
+                        </td>
+                    </tr>
+                    <tr>
+                        <td align=""center"" style=""background-color:#2D1B18;padding:24px 20px;border-bottom:3px solid {SecondaryColor};"">
+                            <h1 style=""margin:0;color:#ffffff;font-size:22px;font-weight:800;line-height:1.3;"">{safeSubject}</h1>
+                        </td>
+                    </tr>
+                    <tr>
+                        <td style=""padding:32px 28px;font-size:15px;line-height:1.7;color:#3e2616;"">
+                            {sanitizedContent}
+                        </td>
+                    </tr>
+                    <tr>
+                        <td align=""center"" style=""background-color:#f8f5f0;padding:28px 20px;border-top:1px solid #eeebe3;font-size:12px;color:#8a786b;line-height:1.6;"">
+                            <div style=""color:{SecondaryColor};font-weight:800;font-size:12px;letter-spacing:2px;margin-bottom:8px;"">STAY SWEET.</div>
+                            <div>Delly Belly Bakery &amp; Cake Shop</div>
+                            <div>Bhopa Road &amp; Jansath Road, Muzaffarnagar</div>
+                            <div>{SupportPhone} &bull; {SupportEmail}</div>
+                            <div style=""margin-top:16px;"">
+                                <a href=""{{{{{{RESEND_UNSUBSCRIBE_URL}}}}}}"" style=""color:#6e5e52;text-decoration:underline;"">Unsubscribe from this list</a>
+                            </div>
+                        </td>
+                    </tr>
+                </table>
+            </td>
+        </tr>
+    </table>
+</body>
+</html>";
         }
 
         public static string GetContactAdminTemplate(string fullName, string email, string? phone, string message)
