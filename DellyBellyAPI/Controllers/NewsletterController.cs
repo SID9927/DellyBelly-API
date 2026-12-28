@@ -79,8 +79,8 @@ namespace DellyBellyAPI.Controllers
                 SubscriptionId = subscription.Id,
                 Email = emailLower,
                 Action = "Subscribe",
-                Status = _marketing.IsEnabled ? "Pending" : "DeadLetter",
-                LastErrorCategory = _marketing.IsEnabled ? null : "MarketingDisabled",
+                Status = _marketing.IsContactSyncEnabled ? "Pending" : "DeadLetter",
+                LastErrorCategory = _marketing.IsContactSyncEnabled ? null : "ContactSyncDisabled",
                 NextAttemptAtUtc = DateTime.UtcNow,
                 UpdatedAtUtc = DateTime.UtcNow
             });
@@ -112,8 +112,8 @@ namespace DellyBellyAPI.Controllers
                     SubscriptionId = existing.Id,
                     Email = emailLower,
                     Action = "Unsubscribe",
-                    Status = _marketing.IsEnabled ? "Pending" : "DeadLetter",
-                    LastErrorCategory = _marketing.IsEnabled ? null : "MarketingDisabled",
+                    Status = _marketing.IsContactSyncEnabled ? "Pending" : "DeadLetter",
+                    LastErrorCategory = _marketing.IsContactSyncEnabled ? null : "ContactSyncDisabled",
                     NextAttemptAtUtc = DateTime.UtcNow,
                     UpdatedAtUtc = DateTime.UtcNow
                 });
@@ -532,11 +532,13 @@ namespace DellyBellyAPI.Controllers
             if (campaign.Status == "Canceled")
                 return Conflict(new { message = "Canceled campaigns cannot be sent. Create a new draft." });
 
-            if (!_marketing.IsEnabled)
+            if (!_marketing.IsBroadcastEnabled)
                 return StatusCode(503, new { message = "Marketing broadcasts are disabled in this environment." });
 
             DateTime? scheduledUtc = dto.ScheduledAtUtc?.ToUniversalTime();
             DateTime? expiresUtc = dto.ExpiresAtUtc?.ToUniversalTime();
+            if (scheduledUtc.HasValue && !_marketing.IsScheduledDispatchEnabled)
+                return StatusCode(503, new { message = "Scheduled broadcast dispatch is disabled in this environment." });
             if (expiresUtc.HasValue && expiresUtc.Value <= DateTime.UtcNow)
             {
                 campaign.Status = "Expired";
@@ -619,8 +621,8 @@ namespace DellyBellyAPI.Controllers
         [Authorize(Access.Administration)]
         public async Task<IActionResult> RescheduleCampaign(int id, [FromBody] CampaignSendDto dto, CancellationToken cancel)
         {
-            if (!_marketing.IsEnabled)
-                return StatusCode(503, new { message = "Marketing broadcasts are disabled in this environment." });
+            if (!_marketing.IsScheduledDispatchEnabled)
+                return StatusCode(503, new { message = "Scheduled broadcast dispatch is disabled in this environment." });
 
             if (!dto.ScheduledAtUtc.HasValue)
                 return BadRequest(new { message = "New scheduled time is required." });
@@ -908,6 +910,104 @@ namespace DellyBellyAPI.Controllers
         public IActionResult Broadcast()
         {
             return StatusCode(410, new { message = "Legacy per-recipient broadcast is retired. Use /api/newsletter/campaigns with Resend Broadcasts API." });
+        }
+
+        // Super Admin-only boolean diagnostic. NEVER returns actual secret values, prefixes, or lengths.
+        [HttpGet("config-health")]
+        [Authorize(Access.SuperOnly)]
+        public IActionResult GetConfigHealth()
+        {
+            var env = _config["ASPNETCORE_ENVIRONMENT"] ?? _config["DOTNET_ENVIRONMENT"] ?? string.Empty;
+            var allowedEnv = _config["Marketing:AllowedEnvironment"] ?? "Production";
+            var envAllowed = string.Equals(env, allowedEnv, StringComparison.OrdinalIgnoreCase);
+
+            var webhookSecret = _config["Resend:WebhookSecret"]?.Trim();
+            var webhookConfigured = IsValidWebhookSecret(webhookSecret);
+            var marketingKeyConfigured = _marketing.HasDedicatedApiKey;
+            var segmentConfigured = !string.IsNullOrWhiteSpace(_marketing.SegmentId);
+            var transactionalConfigured = !string.IsNullOrWhiteSpace(_config["EmailSettings:AppPassword"]);
+            var testEmailEnabled = bool.TryParse(_config["Newsletter:TestEmailEnabled"], out var te) && te;
+
+            return Ok(new
+            {
+                environment = env,
+                allowedEnvironment = allowedEnv,
+                environmentAllowed = envAllowed,
+                marketingApiKeyConfigured = marketingKeyConfigured,
+                segmentConfigured,
+                webhookSecretConfigured = webhookConfigured,
+                transactionalEmailKeyConfigured = transactionalConfigured,
+                marketingEnabled = _marketing.IsEnabled,
+                contactSyncEnabled = _marketing.IsContactSyncEnabled,
+                broadcastEnabled = _marketing.IsBroadcastEnabled,
+                scheduledDispatchEnabled = _marketing.IsScheduledDispatchEnabled,
+                testEmailEnabled,
+                maxContacts = _marketing.MaxContacts,
+                maxRequestsPerSecond = _marketing.MaxRequestsPerSecond,
+                configurationComplete = envAllowed && marketingKeyConfigured && segmentConfigured && webhookConfigured,
+                liveConnectivityNote = "Configuration presence only. Use GET /api/newsletter/connectivity-check to verify segment access."
+            });
+        }
+
+        // Separate Super Admin-only read-only connectivity check using GET /segments/{segmentId}.
+        // Never exposes secrets or subscriber data.
+        [HttpGet("connectivity-check")]
+        [Authorize(Access.SuperOnly)]
+        public async Task<IActionResult> CheckConnectivity(CancellationToken cancel)
+        {
+            var expectedName = (_config["Marketing:ExpectedSegmentName"] ?? "Delly Belly Newsletter").Trim();
+            var configured = _marketing.IsConfigured;
+            if (!configured)
+            {
+                return StatusCode(503, new
+                {
+                    configured = false,
+                    reachable = false,
+                    segmentIdMatches = false,
+                    segmentNameMatches = false,
+                    expectedSegmentName = expectedName,
+                    errorCategory = "MarketingNotConfigured"
+                });
+            }
+
+            var res = await _marketing.ValidateSegmentAsync(cancel);
+            if (!res.Success)
+            {
+                return StatusCode(502, new
+                {
+                    configured = true,
+                    reachable = false,
+                    segmentIdMatches = false,
+                    segmentNameMatches = false,
+                    expectedSegmentName = expectedName,
+                    httpStatus = res.HttpStatus,
+                    errorCategory = res.ErrorCategory
+                });
+            }
+
+            var segmentIdMatches = string.Equals(res.ProviderId?.Trim(), _marketing.SegmentId, StringComparison.Ordinal);
+            var actualName = res.ProviderStatus?.Trim();
+            var segmentNameMatches = string.Equals(actualName, expectedName, StringComparison.OrdinalIgnoreCase);
+
+            return Ok(new
+            {
+                configured = true,
+                reachable = true,
+                segmentIdMatches,
+                segmentNameMatches,
+                expectedSegmentName = expectedName,
+                actualSegmentName = actualName,
+                httpStatus = res.HttpStatus,
+                errorCategory = segmentIdMatches && segmentNameMatches ? null : "SegmentMismatch"
+            });
+        }
+
+        private static bool IsValidWebhookSecret(string? secret)
+        {
+            if (string.IsNullOrWhiteSpace(secret) || !secret.StartsWith("whsec_", StringComparison.Ordinal))
+                return false;
+            try { return Convert.FromBase64String(secret["whsec_".Length..]).Length > 0; }
+            catch { return false; }
         }
 
         [HttpGet("quota")]
