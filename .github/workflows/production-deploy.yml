@@ -42,7 +42,7 @@ jobs:
       - name: Publish API Release
         run: dotnet publish DellyBellyAPI/DellyBelly.API.csproj -c Release -o ./publish
 
-      # Step 6.1: Configure Target Environment & Email Secret
+      # Step 6.1: Configure Target Environment & Transactional Email Secret (shared step — NO marketing secrets here)
       - name: Configure Environment & Secrets
         if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/production')
         env:
@@ -74,7 +74,8 @@ jobs:
                       ET.SubElement(env_vars, "environmentVariable", {"name": name, "value": value})
 
                   upsert_env_var("ASPNETCORE_ENVIRONMENT", target_env)
-                  print(f"Configured web.config environment to {target_env}.")
+                  upsert_env_var("EmailSettings__EnvironmentTag", "production" if is_prod else "staging")
+                  print(f"Configured web.config environment to {target_env} (EmailSettings__EnvironmentTag={'production' if is_prod else 'staging'}).")
 
                   if resend_api_key:
                       upsert_env_var("EmailSettings__AppPassword", resend_api_key)
@@ -92,6 +93,78 @@ jobs:
           if os.path.exists(unused_settings):
               os.remove(unused_settings)
               print(f"Deleted {unused_settings} from {target_env} publish bundle.")
+
+      # Step 6.2: Configure Resend Marketing & Webhook Secrets (PRODUCTION ONLY — QA never receives these)
+      - name: Configure Production Marketing Secrets
+        if: github.event_name == 'push' && github.ref == 'refs/heads/production'
+        env:
+          RESEND_MARKETING_API_KEY: ${{ secrets.RESEND_MARKETING_API_KEY }}
+          RESEND_MARKETING_SEGMENT_ID: ${{ secrets.RESEND_MARKETING_SEGMENT_ID }}
+          RESEND_WEBHOOK_SECRET: ${{ secrets.RESEND_WEBHOOK_SECRET }}
+        shell: python
+        run: |
+          import os
+          import sys
+          import xml.etree.ElementTree as ET
+
+          web_config_path = "./publish/web.config"
+          if not os.path.exists(web_config_path):
+              print("ERROR: web.config not found in publish directory!")
+              sys.exit(1)
+
+          tree = ET.parse(web_config_path)
+          root = tree.getroot()
+          asp_net_core = root.find(".//aspNetCore")
+          if asp_net_core is None:
+              print("ERROR: aspNetCore element not found in web.config!")
+              sys.exit(1)
+
+          env_vars = asp_net_core.find("environmentVariables")
+          if env_vars is None:
+              env_vars = ET.SubElement(asp_net_core, "environmentVariables")
+
+          def upsert_env_var(name, value):
+              for elem in env_vars.findall("environmentVariable"):
+                  if elem.get("name") == name:
+                      elem.set("value", value)
+                      return
+              ET.SubElement(env_vars, "environmentVariable", {"name": name, "value": value})
+
+          # Inject production marketing secrets safely via XML DOM (no string concatenation or secret echoing).
+          marketing_key = os.environ.get("RESEND_MARKETING_API_KEY", "").strip()
+          segment_id = os.environ.get("RESEND_MARKETING_SEGMENT_ID", "").strip()
+          webhook_secret = os.environ.get("RESEND_WEBHOOK_SECRET", "").strip()
+
+          if marketing_key:
+              upsert_env_var("Marketing__ApiKey", marketing_key)
+              print("Injected Marketing__ApiKey into production web.config.")
+          else:
+              print("WARNING: RESEND_MARKETING_API_KEY secret is empty; skipped.")
+
+          if segment_id:
+              upsert_env_var("Marketing__SegmentId", segment_id)
+              print("Injected Marketing__SegmentId into production web.config.")
+          else:
+              print("WARNING: RESEND_MARKETING_SEGMENT_ID secret is empty; skipped.")
+
+          if webhook_secret:
+              upsert_env_var("Resend__WebhookSecret", webhook_secret)
+              print("Injected Resend__WebhookSecret into production web.config.")
+          else:
+              print("WARNING: RESEND_WEBHOOK_SECRET secret is empty; skipped.")
+
+          # Safe defaults: marketing, contact sync, broadcasts, scheduling, and test emails all stay disabled.
+          upsert_env_var("Marketing__Enabled", "false")
+          upsert_env_var("Marketing__ContactSyncEnabled", "false")
+          upsert_env_var("Marketing__BroadcastEnabled", "false")
+          upsert_env_var("Marketing__ScheduledDispatchEnabled", "false")
+          upsert_env_var("Marketing__AllowedEnvironment", "Production")
+          upsert_env_var("Marketing__MaxContacts", "1000")
+          upsert_env_var("Marketing__MaxRequestsPerSecond", "5")
+          upsert_env_var("Newsletter__TestEmailEnabled", "false")
+          print("Applied safe marketing defaults (all live dispatch and sync flags disabled).")
+
+          tree.write(web_config_path, encoding="utf-8", xml_declaration=True)
 
 
       # Step 6.5: Place App Offline (Production)

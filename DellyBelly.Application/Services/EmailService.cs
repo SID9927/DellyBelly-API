@@ -58,7 +58,11 @@ namespace DellyBelly.Application.Services
                 if (host.Contains("resend", StringComparison.OrdinalIgnoreCase)
                     || apiKey.StartsWith("re_", StringComparison.Ordinal))
                 {
-                    isSuccess = await SendViaResendApiAsync(fromEmail, apiKey, toEmail, subject, body, isHtml);
+                    var envTag = NormalizeEnvironmentTag(
+                        _config["EmailSettings:EnvironmentTag"]
+                        ?? _config["ASPNETCORE_ENVIRONMENT"]
+                        ?? _config["DOTNET_ENVIRONMENT"]);
+                    isSuccess = await SendViaResendApiAsync(fromEmail, apiKey, toEmail, subject, body, isHtml, envTag);
                     return isSuccess;
                 }
 
@@ -90,24 +94,51 @@ namespace DellyBelly.Application.Services
             }
         }
 
+        public static string NormalizeEnvironmentTag(string? rawEnvironment)
+        {
+            if (string.IsNullOrWhiteSpace(rawEnvironment)) return "unknown";
+            var chars = rawEnvironment.Trim().ToLowerInvariant()
+                .Select(c => char.IsLetterOrDigit(c) || c == '-' || c == '_' ? c : '_')
+                .ToArray();
+            var normalized = new string(chars);
+            return normalized.Length > 64 ? normalized[..64] : normalized;
+        }
+
+        public static Dictionary<string, object> BuildResendEmailPayload(
+            string fromEmail,
+            string toEmail,
+            string subject,
+            string body,
+            bool isHtml,
+            string environmentTag) => new()
+        {
+            ["from"] = $"Delly Belly Bakery <{fromEmail}>",
+            ["to"] = new[] { toEmail },
+            ["subject"] = subject,
+            [isHtml ? "html" : "text"] = body,
+            ["tags"] = new[]
+            {
+                new Dictionary<string, string>
+                {
+                    ["name"] = "environment",
+                    ["value"] = NormalizeEnvironmentTag(environmentTag)
+                }
+            }
+        };
+
         private static async Task<bool> SendViaResendApiAsync(
             string fromEmail,
             string apiKey,
             string toEmail,
             string subject,
             string body,
-            bool isHtml)
+            bool isHtml,
+            string environmentTag)
         {
             using var request = new HttpRequestMessage(HttpMethod.Post, "https://api.resend.com/emails");
             request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", apiKey);
 
-            var payload = new Dictionary<string, object>
-            {
-                ["from"] = $"Delly Belly Bakery <{fromEmail}>",
-                ["to"] = new[] { toEmail },
-                ["subject"] = subject,
-                [isHtml ? "html" : "text"] = body
-            };
+            var payload = BuildResendEmailPayload(fromEmail, toEmail, subject, body, isHtml, environmentTag);
             request.Content = JsonContent.Create(payload);
 
             using var response = await ResendHttpClient.SendAsync(request);

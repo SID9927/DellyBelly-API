@@ -127,7 +127,7 @@ internal static class Phase4D
         var now = DateTimeOffset.UtcNow;
         var tsNow = now.ToUnixTimeSeconds().ToString();
         var tsOld = now.AddMinutes(-10).ToUnixTimeSeconds().ToString();
-        var bounceBody = "{\"type\":\"email.bounced\",\"data\":{\"to\":[\"two@example.invalid\"]}}";
+        var bounceBody = "{\"type\":\"email.bounced\",\"data\":{\"to\":[\"two@example.invalid\"],\"tags\":[{\"name\":\"environment\",\"value\":\"production\"}]}}";
         Check(ResendWebhookController.VerifySvixSignature(bounceBody, "msg_1", tsNow, Sign("msg_1", tsNow, bounceBody, secretBytes), whSecret, now, out _),
             "Svix webhook valid HMAC-SHA256 signature accepted");
         Check(!ResendWebhookController.VerifySvixSignature(bounceBody + " ", "msg_1", tsNow, Sign("msg_1", tsNow, bounceBody, secretBytes), whSecret, now, out var e1) && e1 == "SignatureMismatch",
@@ -148,7 +148,207 @@ internal static class Phase4D
         Check(!(await db.NewsletterSubscriptions.SingleAsync(s => s.Email == "two@example.invalid")).IsActive,
             "out-of-order contact.updated unsubscribed=false never reactivates opted-out subscriber");
 
+        // 9. Phase 4D.2 — strict key isolation, independent feature controls, mocked segment validation & config-health
+        var cfgNoFallback = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["ASPNETCORE_ENVIRONMENT"] = "Production",
+            ["EmailSettings:AppPassword"] = "re_transactional_only_key",
+            ["Marketing:SegmentId"] = "seg_test_123",
+            ["Marketing:Enabled"] = "true",
+            ["Marketing:ContactSyncEnabled"] = "true",
+            ["Marketing:BroadcastEnabled"] = "true"
+        }).Build();
+        var mktNoKey = new ResendMarketingService(cfgNoFallback);
+        Check(!mktNoKey.HasDedicatedApiKey && !mktNoKey.IsConfigured && !mktNoKey.IsEnabled,
+            "marketing NEVER falls back to transactional EmailSettings:AppPassword");
+
+        var cfgReadyDisabled = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["ASPNETCORE_ENVIRONMENT"] = "Production",
+            ["EmailSettings:AppPassword"] = "re_transactional_secret_value",
+            ["Marketing:ApiKey"] = "re_marketing_secret_value",
+            ["Marketing:SegmentId"] = "seg_prod_secret_id",
+            ["Resend:WebhookSecret"] = whSecret,
+            ["Marketing:Enabled"] = "false",
+            ["Marketing:ContactSyncEnabled"] = "false",
+            ["Marketing:BroadcastEnabled"] = "false",
+            ["Marketing:ScheduledDispatchEnabled"] = "false",
+            ["Marketing:AllowedEnvironment"] = "Production",
+            ["Newsletter:TestEmailEnabled"] = "false"
+        }).Build();
+
+        string? capturedPath = null;
+        string? capturedAuth = null;
+        using var mockHttp = new HttpClient(new StubHandler((req) =>
+        {
+            capturedPath = req.RequestUri?.AbsolutePath;
+            capturedAuth = req.Headers.Authorization?.Parameter;
+            return new HttpResponseMessage(System.Net.HttpStatusCode.OK)
+            {
+                Content = new StringContent("{\"id\":\"seg_prod_secret_id\",\"name\":\"Delly Belly Newsletter\"}", System.Text.Encoding.UTF8, "application/json")
+            };
+        }));
+        var mktReady = new ResendMarketingService(cfgReadyDisabled, mockHttp);
+        Check(mktReady.HasDedicatedApiKey && mktReady.IsConfigured && !mktReady.IsEnabled && !mktReady.IsContactSyncEnabled && !mktReady.IsBroadcastEnabled && !mktReady.IsScheduledDispatchEnabled,
+            "all live marketing flags fail closed while configured");
+        var syncDis = await mktReady.UpsertContactAsync("a@example.invalid", false, "k1", CancellationToken.None);
+        Check(!syncDis.Success && syncDis.ErrorCategory == "ContactSyncDisabled", "contact sync blocked when disabled");
+        var bcDis = await mktReady.CreateBroadcastAsync(new BroadcastScheduleRequest("hello@dellybelly.in", "Sub", "<p>Hi</p>", "seg_prod_secret_id", "k2", null), CancellationToken.None);
+        Check(!bcDis.Success && bcDis.ErrorCategory == "BroadcastDisabled", "broadcast blocked when disabled");
+        var segVal = await mktReady.ValidateSegmentAsync(CancellationToken.None);
+        Check(segVal.Success && capturedPath == "/segments/seg_prod_secret_id" && capturedAuth == "re_marketing_secret_value",
+            "ValidateSegmentAsync uses dedicated marketing key on GET /segments/{id}");
+
+        var cfgHealthCtrl = new NewsletterController(db, new FakeMail(), mktReady, cfgReadyDisabled);
+        var healthRes = (OkObjectResult)cfgHealthCtrl.GetConfigHealth();
+        var healthJson = System.Text.Json.JsonSerializer.Serialize(healthRes.Value);
+        Check(healthJson.Contains("\"marketingApiKeyConfigured\":true")
+              && healthJson.Contains("\"segmentConfigured\":true")
+              && healthJson.Contains("\"webhookSecretConfigured\":true")
+              && healthJson.Contains("\"contactSyncEnabled\":false")
+              && healthJson.Contains("\"broadcastEnabled\":false")
+              && healthJson.Contains("\"scheduledDispatchEnabled\":false")
+              && healthJson.Contains("\"testEmailEnabled\":false")
+              && healthJson.Contains("\"configurationComplete\":true")
+              && !healthJson.Contains("readyForLiveActivation")
+              && !healthJson.Contains("re_marketing_secret_value")
+              && !healthJson.Contains("re_transactional_secret_value")
+              && !healthJson.Contains("seg_prod_secret_id")
+              && !healthJson.Contains("whsec_"),
+            "Super Admin config-health exposes booleans only (configurationComplete, zero secret leakage)");
+
+        // 10. Phase 4D.2 Final Hardening — Resend tags, QA/Prod webhook isolation, restart idempotency, connectivity check
+        var txPayload = GmailEmailService.BuildResendEmailPayload("hello@dellybelly.in", "user@example.invalid", "OTP", "<p>123456</p>", true, "Staging");
+        var txPayloadJson = System.Text.Json.JsonSerializer.Serialize(txPayload);
+        Check(txPayloadJson.Contains("\"name\":\"environment\"") && txPayloadJson.Contains("\"value\":\"staging\""),
+            "transactional Resend /emails payload attaches normalized environment tag");
+
+        db.NewsletterSubscriptions.Add(new NewsletterSubscription { Email = "prod-sub@example.invalid", IsActive = true });
+        db.NewsletterSubscriptions.Add(new NewsletterSubscription { Email = "prod-bounce@example.invalid", IsActive = true });
+        db.NewsletterSubscriptions.Add(new NewsletterSubscription { Email = "prod-unclass@example.invalid", IsActive = true });
+        db.NewsletterSubscriptions.Add(new NewsletterSubscription { Email = "prod-unsub@example.invalid", IsActive = true });
+        await db.SaveChangesAsync();
+
+        var prodWhCtrl = new ResendWebhookController(db, cfgReadyDisabled, memCache);
+        var qaBounce = "{\"type\":\"email.bounced\",\"data\":{\"to\":[\"prod-sub@example.invalid\"],\"tags\":[{\"name\":\"environment\",\"value\":\"staging\"}]}}";
+        var qaBounceRes = (OkObjectResult)await prodWhCtrl.ProcessVerifiedEventAsync(qaBounce, "msg_qa_bounce_1", CancellationToken.None);
+        Check((await db.NewsletterSubscriptions.SingleAsync(s => s.Email == "prod-sub@example.invalid")).IsActive
+              && System.Text.Json.JsonSerializer.Serialize(qaBounceRes.Value).Contains("NonProductionEvent"),
+            "QA bounce with staging tag NEVER suppresses production subscriber");
+
+        var qaComplaint = "{\"type\":\"email.complained\",\"data\":{\"to\":[\"prod-sub@example.invalid\"],\"tags\":{\"environment\":\"staging\"}}}";
+        var qaComplaintRes = (OkObjectResult)await prodWhCtrl.ProcessVerifiedEventAsync(qaComplaint, "msg_qa_comp_1", CancellationToken.None);
+        Check((await db.NewsletterSubscriptions.SingleAsync(s => s.Email == "prod-sub@example.invalid")).IsActive
+              && System.Text.Json.JsonSerializer.Serialize(qaComplaintRes.Value).Contains("NonProductionEvent"),
+            "QA complaint with object-form staging tag NEVER suppresses production subscriber");
+
+        var prodBounce = "{\"type\":\"email.bounced\",\"data\":{\"to\":[\"prod-bounce@example.invalid\"],\"tags\":[{\"name\":\"environment\",\"value\":\"production\"}]}}";
+        var prodBounceRes = (OkObjectResult)await prodWhCtrl.ProcessVerifiedEventAsync(prodBounce, "msg_prod_bounce_1", CancellationToken.None);
+        Check(!(await db.NewsletterSubscriptions.SingleAsync(s => s.Email == "prod-bounce@example.invalid")).IsActive
+              && System.Text.Json.JsonSerializer.Serialize(prodBounceRes.Value).Contains("production_email"),
+            "production-tagged bounce suppresses production subscriber");
+
+        // Simulated IIS restart (fresh IMemoryCache): repeated suppression updates 0 rows and adds 0 outbox rows
+        var outboxBefore = await db.ContactSyncOutbox.CountAsync();
+        using var restartedCache = new Microsoft.Extensions.Caching.Memory.MemoryCache(new Microsoft.Extensions.Caching.Memory.MemoryCacheOptions());
+        var restartedWhCtrl = new ResendWebhookController(db, cfgReadyDisabled, restartedCache);
+        var replayRes = (OkObjectResult)await restartedWhCtrl.ProcessVerifiedEventAsync(prodBounce, "msg_prod_bounce_1", CancellationToken.None);
+        Check(System.Text.Json.JsonSerializer.Serialize(replayRes.Value).Contains("\"updated\":false")
+              && await db.ContactSyncOutbox.CountAsync() == outboxBefore,
+            "post-restart webhook replay is idempotent (0 updates, 0 duplicate outbox rows)");
+
+        var unclassifiedBounce = "{\"type\":\"email.bounced\",\"data\":{\"to\":[\"prod-unclass@example.invalid\"]}}";
+        var unclassRes = (OkObjectResult)await restartedWhCtrl.ProcessVerifiedEventAsync(unclassifiedBounce, "msg_unclass_1", CancellationToken.None);
+        var unresolvedLog = await db.ApiLogs.AsNoTracking().FirstOrDefaultAsync(l => l.Path == "/api/webhooks/resend/unresolved");
+        Check((await db.NewsletterSubscriptions.SingleAsync(s => s.Email == "prod-unclass@example.invalid")).IsActive
+              && System.Text.Json.JsonSerializer.Serialize(unclassRes.Value).Contains("unresolved_untagged")
+              && unresolvedLog != null
+              && !(unresolvedLog.ResponseBody ?? string.Empty).Contains("prod-unclass@example.invalid"),
+            "untagged bounce without prod ownership preserves subscriber and logs sanitized ApiLog without PII");
+
+        // Legitimate untagged production broadcast bounce correlates via ProviderBroadcastId and suppresses
+        db.NewsletterCampaigns.Add(new NewsletterCampaign
+        {
+            IdempotencyKey = "bc-corr-1",
+            Subject = "Prod Broadcast",
+            HtmlContent = "<p>Hi</p>",
+            Status = "Sent",
+            ProviderBroadcastId = "bc_prod_verified_99"
+        });
+        await db.SaveChangesAsync();
+        var prodBcBounce = "{\"type\":\"email.bounced\",\"data\":{\"to\":[\"prod-unclass@example.invalid\"],\"broadcast_id\":\"bc_prod_verified_99\"}}";
+        var prodBcRes = (OkObjectResult)await restartedWhCtrl.ProcessVerifiedEventAsync(prodBcBounce, "msg_bc_verified_1", CancellationToken.None);
+        Check(!(await db.NewsletterSubscriptions.SingleAsync(s => s.Email == "prod-unclass@example.invalid")).IsActive
+              && System.Text.Json.JsonSerializer.Serialize(prodBcRes.Value).Contains("production_broadcast"),
+            "untagged bounce correlated by production ProviderBroadcastId suppresses subscriber");
+
+        var globalUnsub = "{\"type\":\"contact.updated\",\"data\":{\"email\":\"prod-unsub@example.invalid\",\"unsubscribed\":true}}";
+        var unsubRes = (OkObjectResult)await restartedWhCtrl.ProcessVerifiedEventAsync(globalUnsub, "msg_glob_unsub_1", CancellationToken.None);
+        Check(!(await db.NewsletterSubscriptions.SingleAsync(s => s.Email == "prod-unsub@example.invalid")).IsActive
+              && System.Text.Json.JsonSerializer.Serialize(unsubRes.Value).Contains("global_unsubscribe"),
+            "global contact.updated unsubscribed=true suppresses subscriber");
+
+        // Connectivity check: valid segment, mismatched segment name, timeout, and missing credentials
+        var connOk = (OkObjectResult)await cfgHealthCtrl.CheckConnectivity(CancellationToken.None);
+        var connOkJson = System.Text.Json.JsonSerializer.Serialize(connOk.Value);
+        Check(connOkJson.Contains("\"reachable\":true") && connOkJson.Contains("\"segmentNameMatches\":true"),
+            "connectivity-check validates Delly Belly Newsletter segment name");
+
+        using var mismatchHttp = new HttpClient(new StubHandler(_ => new HttpResponseMessage(System.Net.HttpStatusCode.OK)
+        {
+            Content = new StringContent("{\"id\":\"seg_prod_secret_id\",\"name\":\"Wrong Segment\"}", System.Text.Encoding.UTF8, "application/json")
+        }));
+        var mismatchCtrl = new NewsletterController(db, new FakeMail(), new ResendMarketingService(cfgReadyDisabled, mismatchHttp), cfgReadyDisabled);
+        var mismatchJson = System.Text.Json.JsonSerializer.Serialize(((OkObjectResult)await mismatchCtrl.CheckConnectivity(CancellationToken.None)).Value);
+        Check(mismatchJson.Contains("\"segmentNameMatches\":false") && mismatchJson.Contains("SegmentMismatch"),
+            "connectivity-check flags wrong segment name");
+
+        using var timeoutHttp = new HttpClient(new StubHandler(_ => throw new TaskCanceledException("timeout")));
+        var timeoutCtrl = new NewsletterController(db, new FakeMail(), new ResendMarketingService(cfgReadyDisabled, timeoutHttp), cfgReadyDisabled);
+        var timeoutRes = (ObjectResult)await timeoutCtrl.CheckConnectivity(CancellationToken.None);
+        Check(timeoutRes.StatusCode == 502 && System.Text.Json.JsonSerializer.Serialize(timeoutRes.Value).Contains("Timeout"),
+            "connectivity-check reports 502 Timeout cleanly");
+
+        var missingCtrl = new NewsletterController(db, new FakeMail(), mktNoKey, cfgNoFallback);
+        var missingConn = (ObjectResult)await missingCtrl.CheckConnectivity(CancellationToken.None);
+        Check(missingConn.StatusCode == 503 && System.Text.Json.JsonSerializer.Serialize(missingConn.Value).Contains("MarketingNotConfigured"),
+            "connectivity-check returns 503 when credentials are missing");
+
+        // Contact sync enabled with broadcasting disabled
+        var cfgSyncOnly = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["ASPNETCORE_ENVIRONMENT"] = "Production",
+            ["Marketing:ApiKey"] = "re_mkt_sync_only",
+            ["Marketing:SegmentId"] = "seg_sync_only",
+            ["Marketing:Enabled"] = "true",
+            ["Marketing:ContactSyncEnabled"] = "true",
+            ["Marketing:BroadcastEnabled"] = "false",
+            ["Marketing:ScheduledDispatchEnabled"] = "false"
+        }).Build();
+        var mktSyncOnly = new ResendMarketingService(cfgSyncOnly);
+        Check(mktSyncOnly.IsContactSyncEnabled && !mktSyncOnly.IsBroadcastEnabled && !mktSyncOnly.IsScheduledDispatchEnabled,
+            "contact sync can be enabled independently while broadcasting stays disabled");
+        var bcWhileSyncOnly = await mktSyncOnly.CreateBroadcastAsync(new BroadcastScheduleRequest("hello@dellybelly.in", "Sub", "<p>Hi</p>", "seg_sync_only", "ks", null), CancellationToken.None);
+        Check(!bcWhileSyncOnly.Success && bcWhileSyncOnly.ErrorCategory == "BroadcastDisabled",
+            "broadcast remains blocked when only contact sync is enabled");
+
+        // Super Admin-only authorization attributes verified on both diagnostic endpoints
+        var healthAuth = typeof(NewsletterController).GetMethod(nameof(NewsletterController.GetConfigHealth))!
+            .GetCustomAttributes(typeof(Microsoft.AspNetCore.Authorization.AuthorizeAttribute), false)
+            .Cast<Microsoft.AspNetCore.Authorization.AuthorizeAttribute>().SingleOrDefault();
+        var connAuth = typeof(NewsletterController).GetMethod(nameof(NewsletterController.CheckConnectivity))!
+            .GetCustomAttributes(typeof(Microsoft.AspNetCore.Authorization.AuthorizeAttribute), false)
+            .Cast<Microsoft.AspNetCore.Authorization.AuthorizeAttribute>().SingleOrDefault();
+        Check(healthAuth?.Policy == DellyBelly.API.Authorization.Access.SuperOnly && connAuth?.Policy == DellyBelly.API.Authorization.Access.SuperOnly,
+            "config-health and connectivity-check require SuperOnly policy");
+
         Console.WriteLine("PASS Phase 4D complete");
+    }
+
+    private sealed class StubHandler(Func<HttpRequestMessage, HttpResponseMessage> responder) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) =>
+            Task.FromResult(responder(request));
     }
 
     public static async Task RunSql()
