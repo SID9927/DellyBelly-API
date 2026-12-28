@@ -11,7 +11,7 @@ public static class Access
 {
     public const string Customer = "customer", Staff = "staff", Manager = "manager",
         Admin = "admin", Super = "super_admin";
-    public const string Workforce = "Workforce", Administration = "Administration";
+    public const string Workforce = "Workforce", Administration = "Administration", SuperOnly = "SuperOnly";
     public static bool IsWorkforce(string? role) => role is Staff or Manager or Admin or Super;
     public static int Subject(this ClaimsPrincipal user) =>
         int.TryParse(user.FindFirstValue(ClaimTypes.NameIdentifier), out var id) ? id : 0;
@@ -21,6 +21,7 @@ public static class Access
         options.AddPolicy(Customer, p => p.RequireAuthenticatedUser().RequireRole(Customer));
         options.AddPolicy(Workforce, p => p.RequireAuthenticatedUser().RequireRole(Staff, Manager, Admin, Super));
         options.AddPolicy(Administration, p => p.RequireAuthenticatedUser().RequireRole(Admin, Super));
+        options.AddPolicy(SuperOnly, p => p.RequireAuthenticatedUser().RequireRole(Super));
         foreach (var permission in Permissions.All)
             options.AddPolicy(permission, p => p.RequireAuthenticatedUser().RequireClaim(Permissions.Claim, permission));
         options.FallbackPolicy = options.DefaultPolicy = new AuthorizationPolicyBuilder()

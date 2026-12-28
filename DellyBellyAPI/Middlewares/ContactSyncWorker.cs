@@ -13,7 +13,7 @@ public sealed class ContactSyncWorker(
 {
     public async Task<int> ProcessOnceAsync(CancellationToken cancel)
     {
-        if (!marketing.IsEnabled) return 0;
+        if (!marketing.IsContactSyncEnabled) return 0;
 
         await using var scope = scopes.CreateAsyncScope();
         var db = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
@@ -86,7 +86,7 @@ public sealed class ContactSyncWorker(
         {
             try
             {
-                if (marketing.IsEnabled)
+                if (marketing.IsContactSyncEnabled)
                     await ProcessOnceAsync(stoppingToken);
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
