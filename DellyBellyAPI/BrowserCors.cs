@@ -10,7 +10,7 @@ public static class BrowserCors
         {
             "development" => ["http://localhost:5173", "http://127.0.0.1:5173",
                               "http://localhost:4173", "http://127.0.0.1:4173"],
-            "staging" => ["https://delly-belly.netlify.app"],
+            "staging" => ["https://delly-belly-qa.pages.dev", "https://delly-belly.netlify.app"],
             "production" => ["https://www.dellybelly.in"],
             _ => []
         };

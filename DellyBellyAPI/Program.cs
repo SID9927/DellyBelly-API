@@ -55,6 +55,9 @@ builder.Services.AddScoped<ICustomerService, CustomerService>();
 builder.Services.AddScoped<IEmployeeService, EmployeeService>();
 builder.Services.AddScoped<IGalleryService, GalleryService>();
 builder.Services.AddScoped<IEmailService, GmailEmailService>();
+builder.Services.AddSingleton<IResendMarketingClient, ResendMarketingService>();
+builder.Services.AddSingleton<ContactSyncWorker>();
+builder.Services.AddHostedService(sp => sp.GetRequiredService<ContactSyncWorker>());
 builder.Services.AddScoped<IFeedbackService, FeedbackService>();
 builder.Services.AddScoped<IWishlistService, WishlistService>();
 

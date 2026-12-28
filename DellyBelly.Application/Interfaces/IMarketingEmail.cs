@@ -1,0 +1,44 @@
+using System.Threading;
+using System.Threading.Tasks;
+
+namespace DellyBelly.Application.Interfaces
+{
+    public sealed record EmailQuotaStatus(
+        string Provider,
+        bool IsAvailable,
+        int ConfiguredDailyLimit,
+        int ConfiguredMonthlyLimit,
+        int? SentToday,
+        int? SentThisMonth,
+        int? RemainingDaily,
+        int? RemainingMonthly,
+        string Note);
+
+    public sealed record MarketingResult(
+        bool Success,
+        bool Ambiguous,
+        string? ProviderId,
+        string? ProviderStatus,
+        string? ErrorCategory,
+        int HttpStatus);
+
+    public sealed record BroadcastScheduleRequest(
+        string FromEmail,
+        string Subject,
+        string HtmlBody,
+        string SegmentId,
+        string IdempotencyKey,
+        System.DateTime? ScheduledAtUtc);
+
+    public interface IResendMarketingClient
+    {
+        bool IsEnabled { get; }
+        string SegmentId { get; }
+        int MaxContacts { get; }
+        Task<MarketingResult> UpsertContactAsync(string email, bool unsubscribed, string idempotencyKey, CancellationToken cancel);
+        Task<MarketingResult> CreateBroadcastAsync(BroadcastScheduleRequest request, CancellationToken cancel);
+        Task<MarketingResult> SendBroadcastAsync(string broadcastId, string idempotencyKey, CancellationToken cancel);
+        Task<MarketingResult> CancelBroadcastAsync(string broadcastId, CancellationToken cancel);
+        Task<MarketingResult> GetBroadcastAsync(string broadcastId, CancellationToken cancel);
+    }
+}
