@@ -77,35 +77,137 @@ namespace DellyBelly.Application.Services
             var normalized = email.Trim().ToLowerInvariant();
             if (unsubscribed)
             {
-                // Update existing contact directly using current Contacts API (never auto-creates unsubscribed duplicates).
-                return await SendAsync(
+                // Update existing contact directly (never auto-creates unsubscribed duplicates, no Idempotency-Key assumption).
+                var patch = await SendAsync(
                     HttpMethod.Patch,
                     $"/contacts/{Uri.EscapeDataString(normalized)}",
                     new Dictionary<string, object> { ["unsubscribed"] = true },
                     null,
                     cancel);
+                if (patch.HttpStatus == 404)
+                    return new MarketingResult(true, false, null, "not_found_skipped", "ContactNotFoundForUnsubscribe", 404);
+                return patch;
             }
 
-            // 1. Create or retrieve contact in global Contacts store (POST /contacts).
-            var created = await SendAsync(
-                HttpMethod.Post,
-                "/contacts",
-                new Dictionary<string, object> { ["email"] = normalized, ["unsubscribed"] = false },
-                idempotencyKey,
-                cancel);
-            if (!created.Success || string.IsNullOrWhiteSpace(created.ProviderId))
-                return created;
+            // 1. Always look up existing contact FIRST so provider-side unsubscribes are NEVER reversed.
+            var existing = await GetContactAsync(normalized, cancel);
+            string? contactId = null;
 
-            // 2. Link contact to dedicated segment (POST /contacts/{id}/segments/{segment_id}).
+            if (existing.Success)
+            {
+                // Preserve provider-side opt-outs / suppressions strictly.
+                if (string.Equals(existing.ProviderStatus, "unsubscribed", StringComparison.OrdinalIgnoreCase))
+                    return new MarketingResult(true, false, existing.ProviderId, "unsubscribed", "UnsubscribedAtProvider", existing.HttpStatus);
+
+                contactId = existing.ProviderId;
+            }
+            else if (existing.HttpStatus == 404)
+            {
+                // 2. Create ONLY when contact absence is confirmed (HTTP 404).
+                var created = await SendAsync(
+                    HttpMethod.Post,
+                    "/contacts",
+                    new Dictionary<string, object> { ["email"] = normalized, ["unsubscribed"] = false },
+                    null,
+                    cancel);
+
+                if (created.Success && !string.IsNullOrWhiteSpace(created.ProviderId))
+                {
+                    contactId = created.ProviderId;
+                }
+                else if (created.HttpStatus is 409 or 422 || created.Ambiguous)
+                {
+                    // Reconcile concurrent creation or ambiguous timeout by re-reading the contact.
+                    var reconciled = await GetContactAsync(normalized, cancel);
+                    if (reconciled.Success)
+                    {
+                        if (string.Equals(reconciled.ProviderStatus, "unsubscribed", StringComparison.OrdinalIgnoreCase))
+                            return new MarketingResult(true, false, reconciled.ProviderId, "unsubscribed", "UnsubscribedAtProvider", reconciled.HttpStatus);
+                        contactId = reconciled.ProviderId;
+                    }
+                    else
+                    {
+                        return created;
+                    }
+                }
+                else
+                {
+                    return created;
+                }
+            }
+            else
+            {
+                // Auth (401/403), rate limit (429), timeout, or 5xx — NEVER treat as absence.
+                return existing;
+            }
+
+            if (string.IsNullOrWhiteSpace(contactId))
+                return new MarketingResult(false, true, null, null, "MissingProviderContactId", existing.HttpStatus);
+
+            // 3. Link active contact to the dedicated segment (POST /contacts/{id}/segments/{segment_id}).
             var linked = await SendAsync(
                 HttpMethod.Post,
-                $"/contacts/{Uri.EscapeDataString(created.ProviderId)}/segments/{Uri.EscapeDataString(SegmentId)}",
+                $"/contacts/{Uri.EscapeDataString(contactId)}/segments/{Uri.EscapeDataString(SegmentId)}",
                 new { },
                 null,
                 cancel);
             return linked.Success
-                ? new MarketingResult(true, false, created.ProviderId, linked.ProviderStatus, null, linked.HttpStatus)
+                ? new MarketingResult(true, false, contactId, linked.ProviderStatus ?? "linked", null, linked.HttpStatus)
                 : linked;
+        }
+
+        private async Task<MarketingResult> GetContactAsync(string normalizedEmail, CancellationToken cancel)
+        {
+            await PaceAsync(cancel);
+            using var req = new HttpRequestMessage(HttpMethod.Get, $"https://api.resend.com/contacts/{Uri.EscapeDataString(normalizedEmail)}");
+            req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", ApiKey);
+            try
+            {
+                using var resp = await _http.SendAsync(req, cancel);
+                var status = (int)resp.StatusCode;
+                if (resp.IsSuccessStatusCode)
+                {
+                    string? id = null;
+                    bool isUnsub = false;
+                    try
+                    {
+                        using var doc = await JsonDocument.ParseAsync(await resp.Content.ReadAsStreamAsync(cancel), cancellationToken: cancel);
+                        if (doc.RootElement.TryGetProperty("id", out var idEl)) id = idEl.GetString();
+                        if (doc.RootElement.TryGetProperty("unsubscribed", out var unEl) && unEl.ValueKind == JsonValueKind.True)
+                            isUnsub = true;
+                    }
+                    catch { /* keep success; missing id handled by caller */ }
+                    return new MarketingResult(true, false, id, isUnsub ? "unsubscribed" : "active", null, status);
+                }
+                int? retryAfter = status == 429 ? ParseRetryAfterSeconds(resp) : null;
+                var category = status == 429 ? "RateLimited"
+                    : status >= 500 ? "ProviderServerError"
+                    : status is 401 or 403 ? "Unauthorized"
+                    : status == 404 ? "NotFound"
+                    : "ClientRejected";
+                return new MarketingResult(false, status >= 500, null, null, category, status, retryAfter);
+            }
+            catch (TaskCanceledException) when (!cancel.IsCancellationRequested)
+            {
+                return new MarketingResult(false, true, null, null, "Timeout", 0);
+            }
+            catch (HttpRequestException)
+            {
+                return new MarketingResult(false, true, null, null, "NetworkError", 0);
+            }
+        }
+
+        private static int? ParseRetryAfterSeconds(HttpResponseMessage resp)
+        {
+            if (resp.Headers.RetryAfter == null) return null;
+            if (resp.Headers.RetryAfter.Delta.HasValue)
+                return Math.Clamp((int)Math.Ceiling(resp.Headers.RetryAfter.Delta.Value.TotalSeconds), 1, 3600);
+            if (resp.Headers.RetryAfter.Date.HasValue)
+            {
+                var secs = (int)Math.Ceiling((resp.Headers.RetryAfter.Date.Value - DateTimeOffset.UtcNow).TotalSeconds);
+                return Math.Clamp(secs, 1, 3600);
+            }
+            return null;
         }
 
         // Note: Broadcast API does not guarantee Idempotency-Key deduplication on all plans;
@@ -183,12 +285,13 @@ namespace DellyBelly.Application.Services
                     catch { /* Do not treat unparseable success body as failure. */ }
                     return new MarketingResult(true, false, id, providerStatus, null, status);
                 }
+                int? retryAfter = status == 429 ? ParseRetryAfterSeconds(resp) : null;
                 var category = status == 429 ? "RateLimited"
                     : status >= 500 ? "ProviderServerError"
                     : status is 401 or 403 ? "Unauthorized"
                     : status == 404 ? "NotFound"
                     : "ClientRejected";
-                return new MarketingResult(false, status >= 500, null, null, category, status);
+                return new MarketingResult(false, status >= 500, null, null, category, status, retryAfter);
             }
             catch (TaskCanceledException) when (!cancel.IsCancellationRequested)
             {
