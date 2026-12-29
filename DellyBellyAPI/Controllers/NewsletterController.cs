@@ -212,165 +212,178 @@ namespace DellyBellyAPI.Controllers
 
             try
             {
-                await using var tx = _context.Database.IsRelational()
-                    ? await _context.Database.BeginTransactionAsync(cancel)
-                    : null;
-
-                // Cross-instance database-level coordination using SQL Server sp_getapplock (zero schema changes).
-                if (_context.Database.IsRelational() && tx != null)
+                async Task<IActionResult> RunBackfillAsync()
                 {
-                    var conn = _context.Database.GetDbConnection();
-                    await using var lockCmd = conn.CreateCommand();
-                    lockCmd.Transaction = Microsoft.EntityFrameworkCore.Storage.DbContextTransactionExtensions.GetDbTransaction(tx);
-                    lockCmd.CommandText = """
-                        DECLARE @rc INT;
-                        EXEC @rc = sp_getapplock
-                            @Resource = N'DellyBelly_ContactSyncBackfill',
-                            @LockMode = N'Exclusive',
-                            @LockOwner = N'Transaction',
-                            @LockTimeout = 0;
-                        SELECT @rc;
-                        """;
-                    var lockRc = Convert.ToInt32(await lockCmd.ExecuteScalarAsync(cancel));
-                    if (lockRc < 0)
-                    {
-                        await tx.RollbackAsync(cancel);
-                        return Conflict(new { message = "Another synchronization backfill request is already in progress." });
-                    }
-                }
+                    var useTx = _context.Database.IsRelational() && !dryRun;
+                    if (useTx)
+                        _context.ChangeTracker.Clear(); // Ensure retries never re-insert previously tracked outbox rows.
+                    await using var tx = useTx
+                        ? await _context.Database.BeginTransactionAsync(cancel)
+                        : null;
 
-                var allSubs = await _context.NewsletterSubscriptions.AsNoTracking()
-                    .OrderBy(s => s.Id)
-                    .ToListAsync(cancel);
-                var allOutbox = await _context.ContactSyncOutbox.AsNoTracking()
-                    .OrderByDescending(o => o.Id)
-                    .ToListAsync(cancel);
-
-                // Case-insensitive deduplication: prefer inactive (opted-out) if any duplicate row is inactive.
-                var byEmail = new Dictionary<string, NewsletterSubscription>(StringComparer.OrdinalIgnoreCase);
-                int duplicateExcluded = 0;
-                foreach (var sub in allSubs)
-                {
-                    var key = (sub.Email ?? string.Empty).Trim().ToLowerInvariant();
-                    if (string.IsNullOrWhiteSpace(key)) continue;
-                    if (!byEmail.TryGetValue(key, out var existing))
+                    // Cross-instance database-level coordination using SQL Server sp_getapplock (zero schema changes).
+                    // Read-only dryRun previews skip locking and transactions completely.
+                    if (useTx && tx != null)
                     {
-                        byEmail[key] = sub;
+                        var conn = _context.Database.GetDbConnection();
+                        await using var lockCmd = conn.CreateCommand();
+                        lockCmd.Transaction = Microsoft.EntityFrameworkCore.Storage.DbContextTransactionExtensions.GetDbTransaction(tx);
+                        lockCmd.CommandText = """
+                            DECLARE @rc INT;
+                            EXEC @rc = sp_getapplock
+                                @Resource = N'DellyBelly_ContactSyncBackfill',
+                                @LockMode = N'Exclusive',
+                                @LockOwner = N'Transaction',
+                                @LockTimeout = 0;
+                            SELECT @rc;
+                            """;
+                        var lockRc = Convert.ToInt32(await lockCmd.ExecuteScalarAsync(cancel));
+                        if (lockRc < 0)
+                        {
+                            await tx.RollbackAsync(cancel);
+                            return Conflict(new { message = "Another synchronization backfill request is already in progress." });
+                        }
                     }
-                    else
+
+                    var allSubs = await _context.NewsletterSubscriptions.AsNoTracking()
+                        .OrderBy(s => s.Id)
+                        .ToListAsync(cancel);
+                    var allOutbox = await _context.ContactSyncOutbox.AsNoTracking()
+                        .OrderByDescending(o => o.Id)
+                        .ToListAsync(cancel);
+
+                    // Case-insensitive deduplication: prefer inactive (opted-out) if any duplicate row is inactive.
+                    var byEmail = new Dictionary<string, NewsletterSubscription>(StringComparer.OrdinalIgnoreCase);
+                    int duplicateExcluded = 0;
+                    foreach (var sub in allSubs)
                     {
-                        duplicateExcluded++;
-                        // Consent safety: an opted-out duplicate wins over an active duplicate.
-                        if (existing.IsActive && !sub.IsActive)
+                        var key = (sub.Email ?? string.Empty).Trim().ToLowerInvariant();
+                        if (string.IsNullOrWhiteSpace(key)) continue;
+                        if (!byEmail.TryGetValue(key, out var existing))
+                        {
                             byEmail[key] = sub;
-                    }
-                }
-
-                var outboxByEmail = allOutbox
-                    .GroupBy(o => (o.Email ?? string.Empty).Trim().ToLowerInvariant(), StringComparer.OrdinalIgnoreCase)
-                    .ToDictionary(g => g.Key, g => g.ToList(), StringComparer.OrdinalIgnoreCase);
-
-                var activeUniqueCount = byEmail.Values.Count(s => s.IsActive);
-                var exceedsPlanLimit = activeUniqueCount > _marketing.MaxContacts;
-
-                var toEnqueue = new List<ContactSyncOutbox>();
-                int eligibleSubscribe = 0;
-                int eligibleUnsubscribe = 0;
-                int previouslyDisabledRequeued = 0;
-                int alreadyQueuedOrSynced = 0;
-                int optedOutExcluded = 0;
-                var nowUtc = DateTime.UtcNow;
-
-                foreach (var (email, sub) in byEmail)
-                {
-                    outboxByEmail.TryGetValue(email, out var rows);
-                    rows ??= [];
-                    var latest = rows.FirstOrDefault();
-
-                    if (sub.IsActive)
-                    {
-                        // Never block unsubscribes on plan cap — skip only Subscribe inserts when exceeding MaxContacts.
-                        if (exceedsPlanLimit) continue;
-
-                        // Skip if a Subscribe operation is already active/in-flight or synced.
-                        if (latest != null
-                            && latest.Action == "Subscribe"
-                            && latest.Status is "Pending" or "Processing" or "Retry" or "Synced")
-                        {
-                            alreadyQueuedOrSynced++;
-                            continue;
                         }
-
-                        var wasDisabled = latest != null && latest.Status == "DeadLetter" && latest.LastErrorCategory == "ContactSyncDisabled";
-                        if (wasDisabled) previouslyDisabledRequeued++;
-                        eligibleSubscribe++;
-                        toEnqueue.Add(new ContactSyncOutbox
+                        else
                         {
-                            SubscriptionId = sub.Id,
-                            Email = email,
-                            Action = "Subscribe",
-                            Status = "Pending",
-                            NextAttemptAtUtc = nowUtc,
-                            UpdatedAtUtc = nowUtc
-                        });
-                    }
-                    else
-                    {
-                        optedOutExcluded++;
-                        // Reconcile previously disabled unsubscribes OR previously synced subscribes without a subsequent unsubscribe.
-                        var hasActiveOrSyncedUnsub = latest != null
-                            && (latest.Action is "Unsubscribe" or "Suppress")
-                            && latest.Status is "Pending" or "Processing" or "Retry" or "Synced";
-                        if (hasActiveOrSyncedUnsub)
-                        {
-                            alreadyQueuedOrSynced++;
-                            continue;
+                            duplicateExcluded++;
+                            // Consent safety: an opted-out duplicate wins over an active duplicate.
+                            if (existing.IsActive && !sub.IsActive)
+                                byEmail[key] = sub;
                         }
-
-                        var hasDisabledUnsub = rows.Any(o => (o.Action is "Unsubscribe" or "Suppress") && o.Status == "DeadLetter" && o.LastErrorCategory == "ContactSyncDisabled");
-                        var hadSyncedSub = rows.Any(o => o.Action == "Subscribe" && o.Status == "Synced");
-                        if (!hasDisabledUnsub && !hadSyncedSub)
-                            continue;
-
-                        if (hasDisabledUnsub) previouslyDisabledRequeued++;
-                        eligibleUnsubscribe++;
-                        toEnqueue.Add(new ContactSyncOutbox
-                        {
-                            SubscriptionId = sub.Id,
-                            Email = email,
-                            Action = "Unsubscribe",
-                            Status = "Pending",
-                            NextAttemptAtUtc = nowUtc,
-                            UpdatedAtUtc = nowUtc
-                        });
                     }
+
+                    var outboxByEmail = allOutbox
+                        .GroupBy(o => (o.Email ?? string.Empty).Trim().ToLowerInvariant(), StringComparer.OrdinalIgnoreCase)
+                        .ToDictionary(g => g.Key, g => g.ToList(), StringComparer.OrdinalIgnoreCase);
+
+                    var activeUniqueCount = byEmail.Values.Count(s => s.IsActive);
+                    var exceedsPlanLimit = activeUniqueCount > _marketing.MaxContacts;
+
+                    var toEnqueue = new List<ContactSyncOutbox>();
+                    int eligibleSubscribe = 0;
+                    int eligibleUnsubscribe = 0;
+                    int previouslyDisabledRequeued = 0;
+                    int alreadyQueuedOrSynced = 0;
+                    int optedOutExcluded = 0;
+                    var nowUtc = DateTime.UtcNow;
+
+                    foreach (var (email, sub) in byEmail)
+                    {
+                        outboxByEmail.TryGetValue(email, out var rows);
+                        rows ??= [];
+                        var latest = rows.FirstOrDefault();
+
+                        if (sub.IsActive)
+                        {
+                            // Never block unsubscribes on plan cap — skip only Subscribe inserts when exceeding MaxContacts.
+                            if (exceedsPlanLimit) continue;
+
+                            // Skip if a Subscribe operation is already active/in-flight or synced.
+                            if (latest != null
+                                && latest.Action == "Subscribe"
+                                && latest.Status is "Pending" or "Processing" or "Retry" or "Synced")
+                            {
+                                alreadyQueuedOrSynced++;
+                                continue;
+                            }
+
+                            var wasDisabled = latest != null && latest.Status == "DeadLetter" && latest.LastErrorCategory == "ContactSyncDisabled";
+                            if (wasDisabled) previouslyDisabledRequeued++;
+                            eligibleSubscribe++;
+                            toEnqueue.Add(new ContactSyncOutbox
+                            {
+                                SubscriptionId = sub.Id,
+                                Email = email,
+                                Action = "Subscribe",
+                                Status = "Pending",
+                                NextAttemptAtUtc = nowUtc,
+                                UpdatedAtUtc = nowUtc
+                            });
+                        }
+                        else
+                        {
+                            optedOutExcluded++;
+                            // Reconcile previously disabled unsubscribes OR previously synced subscribes without a subsequent unsubscribe.
+                            var hasActiveOrSyncedUnsub = latest != null
+                                && (latest.Action is "Unsubscribe" or "Suppress")
+                                && latest.Status is "Pending" or "Processing" or "Retry" or "Synced";
+                            if (hasActiveOrSyncedUnsub)
+                            {
+                                alreadyQueuedOrSynced++;
+                                continue;
+                            }
+
+                            var hasDisabledUnsub = rows.Any(o => (o.Action is "Unsubscribe" or "Suppress") && o.Status == "DeadLetter" && o.LastErrorCategory == "ContactSyncDisabled");
+                            var hadSyncedSub = rows.Any(o => o.Action == "Subscribe" && o.Status == "Synced");
+                            if (!hasDisabledUnsub && !hadSyncedSub)
+                                continue;
+
+                            if (hasDisabledUnsub) previouslyDisabledRequeued++;
+                            eligibleUnsubscribe++;
+                            toEnqueue.Add(new ContactSyncOutbox
+                            {
+                                SubscriptionId = sub.Id,
+                                Email = email,
+                                Action = "Unsubscribe",
+                                Status = "Pending",
+                                NextAttemptAtUtc = nowUtc,
+                                UpdatedAtUtc = nowUtc
+                            });
+                        }
+                    }
+
+                    if (!dryRun && toEnqueue.Count > 0)
+                    {
+                        _context.ContactSyncOutbox.AddRange(toEnqueue);
+                        await _context.SaveChangesAsync(cancel);
+                    }
+
+                    if (tx != null)
+                        await tx.CommitAsync(cancel);
+
+                    return Ok(new
+                    {
+                        dryRun,
+                        contactSyncEnabled = _marketing.IsContactSyncEnabled,
+                        targetSegment,
+                        maxContacts = _marketing.MaxContacts,
+                        totalLocalSubscribers = allSubs.Count,
+                        eligibleSubscribeCount = eligibleSubscribe,
+                        eligibleUnsubscribeCount = eligibleUnsubscribe,
+                        optedOutExcluded,
+                        previouslyDisabledRequeued,
+                        alreadyQueuedOrSynced,
+                        duplicateLocalExcluded = duplicateExcluded,
+                        exceedsPlanLimit,
+                        enqueuedCount = dryRun ? 0 : toEnqueue.Count
+                    });
                 }
 
-                if (!dryRun && toEnqueue.Count > 0)
-                {
-                    _context.ContactSyncOutbox.AddRange(toEnqueue);
-                    await _context.SaveChangesAsync(cancel);
-                }
+                // Required when EF Core SqlServerRetryingExecutionStrategy (EnableRetryOnFailure) is active.
+                if (_context.Database.IsRelational() && !dryRun)
+                    return await _context.Database.CreateExecutionStrategy().ExecuteAsync(RunBackfillAsync);
 
-                if (tx != null)
-                    await tx.CommitAsync(cancel);
-
-                return Ok(new
-                {
-                    dryRun,
-                    contactSyncEnabled = _marketing.IsContactSyncEnabled,
-                    targetSegment,
-                    maxContacts = _marketing.MaxContacts,
-                    totalLocalSubscribers = allSubs.Count,
-                    eligibleSubscribeCount = eligibleSubscribe,
-                    eligibleUnsubscribeCount = eligibleUnsubscribe,
-                    optedOutExcluded,
-                    previouslyDisabledRequeued,
-                    alreadyQueuedOrSynced,
-                    duplicateLocalExcluded = duplicateExcluded,
-                    exceedsPlanLimit,
-                    enqueuedCount = dryRun ? 0 : toEnqueue.Count
-                });
+                return await RunBackfillAsync();
             }
             finally
             {
