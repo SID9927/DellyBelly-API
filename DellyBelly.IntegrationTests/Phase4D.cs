@@ -599,7 +599,7 @@ internal static class Phase4D
                         CREATE TABLE dbo.ApiLogs (Id BIGINT IDENTITY(1,1) PRIMARY KEY, RequestTime DATETIME2 NOT NULL, QueryString NVARCHAR(100) NULL, RequestBody NVARCHAR(100) NULL, ResponseBody NVARCHAR(100) NULL, IpAddress NVARCHAR(50) NULL);
                         CREATE TABLE dbo.EmailLogs (Id INT IDENTITY(1,1) PRIMARY KEY, SentAt DATETIME2 NOT NULL, IsSuccess BIT NOT NULL);
                         CREATE TABLE dbo.PermissionHistory (Id INT IDENTITY(1,1) PRIMARY KEY);
-                        CREATE TABLE dbo.NewsletterSubscriptions (Id INT IDENTITY(1,1) PRIMARY KEY, Email NVARCHAR(320) NOT NULL, IsActive BIT NOT NULL);
+                        CREATE TABLE dbo.NewsletterSubscriptions (Id INT IDENTITY(1,1) PRIMARY KEY, Email NVARCHAR(320) NOT NULL, IsActive BIT NOT NULL, SubscribedAt DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME());
                         INSERT dbo.ApiLogs(RequestTime) VALUES (DATEADD(DAY,-45,SYSUTCDATETIME()));
                         INSERT dbo.EmailLogs(SentAt,IsSuccess) VALUES (DATEADD(DAY,-100,SYSUTCDATETIME()),1);
                         CREATE USER [DellyTestApp] WITHOUT LOGIN;
@@ -803,6 +803,71 @@ internal static class Phase4D
                     delO.CommandText = "DELETE FROM dbo.ContactSyncOutbox WHERE Id = @id";
                     delO.Parameters.AddWithValue("@id", outboxId);
                     await delO.ExecuteNonQueryAsync();
+                }
+
+                // 4d. Exact QA db42454 state with EnableRetryOnFailure(5): 8 active subscribers, 0 outbox rows, marketing disabled
+                await using (var seedSubs = conn.CreateCommand())
+                {
+                    seedSubs.CommandText = """
+                        DELETE FROM dbo.ContactSyncOutbox;
+                        DELETE FROM dbo.NewsletterSubscriptions;
+                        INSERT dbo.NewsletterSubscriptions (Email, IsActive, SubscribedAt) VALUES
+                            (N'qa1@example.invalid', 1, SYSUTCDATETIME()),
+                            (N'qa2@example.invalid', 1, SYSUTCDATETIME()),
+                            (N'qa3@example.invalid', 1, SYSUTCDATETIME()),
+                            (N'qa4@example.invalid', 1, SYSUTCDATETIME()),
+                            (N'qa5@example.invalid', 1, SYSUTCDATETIME()),
+                            (N'qa6@example.invalid', 1, SYSUTCDATETIME()),
+                            (N'qa7@example.invalid', 1, SYSUTCDATETIME()),
+                            (N'qa8@example.invalid', 1, SYSUTCDATETIME());
+                        """;
+                    await seedSubs.ExecuteNonQueryAsync();
+                }
+                var retryOpts = new DbContextOptionsBuilder<ApplicationDbContext>()
+                    .UseSqlServer(masterCs.ConnectionString, sql => sql.EnableRetryOnFailure(5, TimeSpan.FromSeconds(30), null))
+                    .Options;
+                var qaCfgDisabled = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+                {
+                    ["ASPNETCORE_ENVIRONMENT"] = "Staging",
+                    ["Marketing:Enabled"] = "false",
+                    ["Marketing:ContactSyncEnabled"] = "false",
+                    ["Marketing:AllowedEnvironment"] = "Production"
+                }).Build();
+                await using (var retryDb = new ApplicationDbContext(retryOpts))
+                {
+                    var retryCtrl = new NewsletterController(retryDb, new FakeMail(), new ResendMarketingService(qaCfgDisabled), qaCfgDisabled);
+                    var statusRes = (OkObjectResult)await retryCtrl.GetSyncStatus();
+                    var statusJson = System.Text.Json.JsonSerializer.Serialize(statusRes.Value);
+                    Check(statusJson.Contains("\"pending\":0") && statusJson.Contains("\"synced\":0") && statusJson.Contains("\"lastSyncedAtUtc\":null"),
+                        "empty ContactSyncOutbox GetSyncStatus returns 200 with zero counts and null lastSyncedAtUtc");
+
+                    var dryQaRes = (OkObjectResult)await retryCtrl.EnqueueSubscriberSync(new SyncEnqueueDto { DryRun = true, Confirmed = false }, CancellationToken.None);
+                    var dryQaJson = System.Text.Json.JsonSerializer.Serialize(dryQaRes.Value);
+                    var outboxAfterDry = await retryDb.ContactSyncOutbox.CountAsync();
+                    Check(dryQaJson.Contains("\"eligibleSubscribeCount\":8") && dryQaJson.Contains("\"enqueuedCount\":0") && outboxAfterDry == 0,
+                        "QA db42454 state (8 active, 0 outbox, EnableRetryOnFailure): dryRun=true returns HTTP 200, 8 eligible, 0 writes");
+                }
+                var prodCfgSync = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+                {
+                    ["ASPNETCORE_ENVIRONMENT"] = "Production",
+                    ["Marketing:ApiKey"] = "re_mkt_retry_test",
+                    ["Marketing:SegmentId"] = "seg_retry_test",
+                    ["Marketing:Enabled"] = "true",
+                    ["Marketing:ContactSyncEnabled"] = "true",
+                    ["Marketing:AllowedEnvironment"] = "Production"
+                }).Build();
+                await using (var retryWriteDb = new ApplicationDbContext(retryOpts))
+                {
+                    var retryWriteCtrl = new NewsletterController(retryWriteDb, new FakeMail(), new ResendMarketingService(prodCfgSync), prodCfgSync);
+                    var liveWriteRes = (OkObjectResult)await retryWriteCtrl.EnqueueSubscriberSync(new SyncEnqueueDto { DryRun = false, Confirmed = true }, CancellationToken.None);
+                    var liveWriteJson = System.Text.Json.JsonSerializer.Serialize(liveWriteRes.Value);
+                    Check(liveWriteJson.Contains("\"enqueuedCount\":8") && await retryWriteDb.ContactSyncOutbox.CountAsync() == 8,
+                        "live sync-enqueue succeeds under SqlServerRetryingExecutionStrategy (EnableRetryOnFailure) + sp_getapplock");
+                }
+                await using (var cleanQa = conn.CreateCommand())
+                {
+                    cleanQa.CommandText = "DELETE FROM dbo.ContactSyncOutbox; DELETE FROM dbo.NewsletterSubscriptions;";
+                    await cleanQa.ExecuteNonQueryAsync();
                 }
 
                 // 5. Measure actual storage footprint of Phase 4D objects
