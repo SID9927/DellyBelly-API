@@ -296,8 +296,8 @@ jobs:
               print("app_offline.htm uploaded successfully!")
               
               ftp.quit()
-              print("Waiting 5 seconds for IIS to release locks...")
-              time.sleep(5)
+              print("Waiting 20 seconds for IIS to release locks...")
+              time.sleep(20)
           except Exception as e:
               print(f"Error placing app offline: {e}")
               sys.exit(1)
@@ -314,9 +314,11 @@ jobs:
           server-dir: /wwwroot/
           dangerous-clean-slate: false
 
-      # Step 8: Deploy QA to tryasp.net (FTP/SFTP)
+      # Step 8: Deploy QA to tryasp.net (FTP/SFTP) — exclude app_offline.htm so it stays present throughout sync
       - name: Deploy QA Preview to tryasp.net via FTP
+        id: qa_ftp_1
         if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+        continue-on-error: true
         uses: SamKirkland/FTP-Deploy-Action@v4.3.5
         with:
           server: ${{ secrets.QA_FTP_SERVER }}
@@ -325,6 +327,37 @@ jobs:
           local-dir: ./publish/
           server-dir: /wwwroot/
           dangerous-clean-slate: false
+          exclude: |
+            **/.git*
+            **/.git*/**
+            **/node_modules/**
+            app_offline.htm
+            **/app_offline.htm
+
+      # Step 8.1: Bounded retry for transient QA FTP file-lock failures (550 GetHandle)
+      - name: Wait before QA FTP retry
+        if: steps.qa_ftp_1.outcome == 'failure' && github.ref == 'refs/heads/main' && github.event_name == 'push'
+        shell: bash
+        run: |
+          echo "Transient QA FTP failure detected; waiting 20s with app_offline.htm still in place before retrying..."
+          sleep 20
+
+      - name: Retry Deploy QA Preview to tryasp.net via FTP
+        if: steps.qa_ftp_1.outcome == 'failure' && github.ref == 'refs/heads/main' && github.event_name == 'push'
+        uses: SamKirkland/FTP-Deploy-Action@v4.3.5
+        with:
+          server: ${{ secrets.QA_FTP_SERVER }}
+          username: ${{ secrets.QA_FTP_USERNAME }}
+          password: ${{ secrets.QA_FTP_PASSWORD }}
+          local-dir: ./publish/
+          server-dir: /wwwroot/
+          dangerous-clean-slate: false
+          exclude: |
+            **/.git*
+            **/.git*/**
+            **/node_modules/**
+            app_offline.htm
+            **/app_offline.htm
 
       # Step 9: Remove App Offline (Production)
       - name: Remove App Offline (Production)
