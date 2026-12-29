@@ -101,6 +101,11 @@ jobs:
           RESEND_MARKETING_API_KEY: ${{ secrets.RESEND_MARKETING_API_KEY }}
           RESEND_MARKETING_SEGMENT_ID: ${{ secrets.RESEND_MARKETING_SEGMENT_ID }}
           RESEND_WEBHOOK_SECRET: ${{ secrets.RESEND_WEBHOOK_SECRET }}
+          PROD_MARKETING_ENABLED: ${{ vars.PROD_MARKETING_ENABLED }}
+          PROD_MARKETING_CONTACT_SYNC_ENABLED: ${{ vars.PROD_MARKETING_CONTACT_SYNC_ENABLED }}
+          PROD_MARKETING_BROADCAST_ENABLED: ${{ vars.PROD_MARKETING_BROADCAST_ENABLED }}
+          PROD_MARKETING_SCHEDULED_DISPATCH_ENABLED: ${{ vars.PROD_MARKETING_SCHEDULED_DISPATCH_ENABLED }}
+          PROD_NEWSLETTER_TEST_EMAIL_ENABLED: ${{ vars.PROD_NEWSLETTER_TEST_EMAIL_ENABLED }}
         shell: python
         run: |
           import os
@@ -130,6 +135,9 @@ jobs:
                       return
               ET.SubElement(env_vars, "environmentVariable", {"name": name, "value": value})
 
+          def strict_bool(env_name):
+              return "true" if os.environ.get(env_name, "").strip().lower() == "true" else "false"
+
           # Inject production marketing secrets safely via XML DOM (no string concatenation or secret echoing).
           marketing_key = os.environ.get("RESEND_MARKETING_API_KEY", "").strip()
           segment_id = os.environ.get("RESEND_MARKETING_SEGMENT_ID", "").strip()
@@ -153,16 +161,21 @@ jobs:
           else:
               print("WARNING: RESEND_WEBHOOK_SECRET secret is empty; skipped.")
 
-          # Safe defaults: marketing, contact sync, broadcasts, scheduling, and test emails all stay disabled.
-          upsert_env_var("Marketing__Enabled", "false")
-          upsert_env_var("Marketing__ContactSyncEnabled", "false")
-          upsert_env_var("Marketing__BroadcastEnabled", "false")
-          upsert_env_var("Marketing__ScheduledDispatchEnabled", "false")
+          # Production feature flags from GitHub repository variables — strictly fail closed to "false".
+          flag_pairs = [
+              ("Marketing__Enabled", strict_bool("PROD_MARKETING_ENABLED")),
+              ("Marketing__ContactSyncEnabled", strict_bool("PROD_MARKETING_CONTACT_SYNC_ENABLED")),
+              ("Marketing__BroadcastEnabled", strict_bool("PROD_MARKETING_BROADCAST_ENABLED")),
+              ("Marketing__ScheduledDispatchEnabled", strict_bool("PROD_MARKETING_SCHEDULED_DISPATCH_ENABLED")),
+              ("Newsletter__TestEmailEnabled", strict_bool("PROD_NEWSLETTER_TEST_EMAIL_ENABLED")),
+          ]
+          for k, v in flag_pairs:
+              upsert_env_var(k, v)
+              print(f"Set {k}={v}")
+
           upsert_env_var("Marketing__AllowedEnvironment", "Production")
           upsert_env_var("Marketing__MaxContacts", "1000")
           upsert_env_var("Marketing__MaxRequestsPerSecond", "5")
-          upsert_env_var("Newsletter__TestEmailEnabled", "false")
-          print("Applied safe marketing defaults (all live dispatch and sync flags disabled).")
 
           tree.write(web_config_path, encoding="utf-8", xml_declaration=True)
 

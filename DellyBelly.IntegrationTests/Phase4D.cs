@@ -342,6 +342,213 @@ internal static class Phase4D
         Check(healthAuth?.Policy == DellyBelly.API.Authorization.Access.SuperOnly && connAuth?.Policy == DellyBelly.API.Authorization.Access.SuperOnly,
             "config-health and connectivity-check require SuperOnly policy");
 
+        // 11. Phase 4D.4 — Safe Resend contact lookup, no unsubscribe reversal, Retry-After, backfill & consent races
+        var syncEnqueueAuth = typeof(NewsletterController).GetMethod(nameof(NewsletterController.EnqueueSubscriberSync))!
+            .GetCustomAttributes(typeof(Microsoft.AspNetCore.Authorization.AuthorizeAttribute), false)
+            .Cast<Microsoft.AspNetCore.Authorization.AuthorizeAttribute>().SingleOrDefault();
+        Check(syncEnqueueAuth?.Policy == DellyBelly.API.Authorization.Access.SuperOnly,
+            "sync-enqueue requires SuperOnly policy");
+
+        // 11a. New eligible subscriber: GET 404 -> POST /contacts -> POST /contacts/{id}/segments/{segmentId}
+        var callsNew = new List<string>();
+        using var httpNew = new HttpClient(new StubHandler(req =>
+        {
+            callsNew.Add($"{req.Method} {req.RequestUri!.AbsolutePath}");
+            if (req.Method == HttpMethod.Get) return new HttpResponseMessage(System.Net.HttpStatusCode.NotFound);
+            if (req.Method == HttpMethod.Post && req.RequestUri.AbsolutePath == "/contacts")
+                return new HttpResponseMessage(System.Net.HttpStatusCode.Created) { Content = new StringContent("{\"id\":\"ct_new_1\"}", System.Text.Encoding.UTF8, "application/json") };
+            return new HttpResponseMessage(System.Net.HttpStatusCode.OK) { Content = new StringContent("{\"id\":\"seg_sync_only\"}", System.Text.Encoding.UTF8, "application/json") };
+        }));
+        var mktNew = new ResendMarketingService(cfgSyncOnly, httpNew);
+        var resNew = await mktNew.UpsertContactAsync("new@example.invalid", false, "op-1", CancellationToken.None);
+        Check(resNew.Success && resNew.ProviderId == "ct_new_1"
+              && callsNew.Count == 3
+              && callsNew[0].StartsWith("GET /contacts/")
+              && callsNew[1] == "POST /contacts"
+              && callsNew[2] == "POST /contacts/ct_new_1/segments/seg_sync_only",
+            "new eligible subscriber runs GET 404 -> POST /contacts -> link segment");
+
+        // 11b. Existing active contact: reuses ID without POST /contacts
+        var callsActive = new List<string>();
+        using var httpActive = new HttpClient(new StubHandler(req =>
+        {
+            callsActive.Add($"{req.Method} {req.RequestUri!.AbsolutePath}");
+            if (req.Method == HttpMethod.Get)
+                return new HttpResponseMessage(System.Net.HttpStatusCode.OK) { Content = new StringContent("{\"id\":\"ct_exist_2\",\"unsubscribed\":false}", System.Text.Encoding.UTF8, "application/json") };
+            return new HttpResponseMessage(System.Net.HttpStatusCode.OK) { Content = new StringContent("{}", System.Text.Encoding.UTF8, "application/json") };
+        }));
+        var resActive = await new ResendMarketingService(cfgSyncOnly, httpActive).UpsertContactAsync("active@example.invalid", false, "op-2", CancellationToken.None);
+        Check(resActive.Success && resActive.ProviderId == "ct_exist_2" && !callsActive.Any(c => c == "POST /contacts"),
+            "existing active Resend contact reuses ID without calling POST /contacts");
+
+        // 11c. Existing globally unsubscribed contact: NEVER reversed or added to segment
+        var callsUnsub = new List<string>();
+        using var httpUnsub = new HttpClient(new StubHandler(req =>
+        {
+            callsUnsub.Add($"{req.Method} {req.RequestUri!.AbsolutePath}");
+            return new HttpResponseMessage(System.Net.HttpStatusCode.OK) { Content = new StringContent("{\"id\":\"ct_unsub_3\",\"unsubscribed\":true}", System.Text.Encoding.UTF8, "application/json") };
+        }));
+        var resUnsub = await new ResendMarketingService(cfgSyncOnly, httpUnsub).UpsertContactAsync("unsub@example.invalid", false, "op-3", CancellationToken.None);
+        Check(resUnsub.Success && resUnsub.ErrorCategory == "UnsubscribedAtProvider" && callsUnsub.Count == 1,
+            "existing globally unsubscribed Resend contact is NEVER reactivated");
+
+        // 11d. 401/403/429/timeout on GET NEVER treated as absence
+        foreach (var badStatus in new[] { System.Net.HttpStatusCode.Unauthorized, System.Net.HttpStatusCode.Forbidden, System.Net.HttpStatusCode.TooManyRequests })
+        {
+            var posted = false;
+            using var httpBad = new HttpClient(new StubHandler(req =>
+            {
+                if (req.Method == HttpMethod.Post) posted = true;
+                var r = new HttpResponseMessage(badStatus);
+                if (badStatus == System.Net.HttpStatusCode.TooManyRequests)
+                    r.Headers.RetryAfter = new System.Net.Http.Headers.RetryConditionHeaderValue(TimeSpan.FromSeconds(17));
+                return r;
+            }));
+            var badRes = await new ResendMarketingService(cfgSyncOnly, httpBad).UpsertContactAsync("err@example.invalid", false, "op-err", CancellationToken.None);
+            Check(!badRes.Success && !posted, $"HTTP {(int)badStatus} on GET never creates contact");
+            if (badStatus == System.Net.HttpStatusCode.TooManyRequests)
+                Check(badRes.RetryAfterSeconds == 17, "HTTP 429 Retry-After header captured (17s)");
+        }
+
+        // 11e. Concurrent creation race: GET 404 -> POST 409 -> reconcile GET 200 -> link segment
+        int getCount = 0;
+        using var httpRace = new HttpClient(new StubHandler(req =>
+        {
+            if (req.Method == HttpMethod.Get)
+            {
+                getCount++;
+                return getCount == 1
+                    ? new HttpResponseMessage(System.Net.HttpStatusCode.NotFound)
+                    : new HttpResponseMessage(System.Net.HttpStatusCode.OK) { Content = new StringContent("{\"id\":\"ct_race_4\",\"unsubscribed\":false}", System.Text.Encoding.UTF8, "application/json") };
+            }
+            if (req.RequestUri!.AbsolutePath == "/contacts")
+                return new HttpResponseMessage(System.Net.HttpStatusCode.Conflict);
+            return new HttpResponseMessage(System.Net.HttpStatusCode.OK) { Content = new StringContent("{}", System.Text.Encoding.UTF8, "application/json") };
+        }));
+        var resRace = await new ResendMarketingService(cfgSyncOnly, httpRace).UpsertContactAsync("race@example.invalid", false, "op-race", CancellationToken.None);
+        Check(resRace.Success && resRace.ProviderId == "ct_race_4" && getCount == 2,
+            "concurrent POST 409 reconciles via GET and links existing contact ID");
+
+        // 11f. Backfill endpoint: dry-run, confirmation required, disabled blocked, duplicate/disabled reconciliation
+        var bfOpts = new DbContextOptionsBuilder<ApplicationDbContext>()
+            .UseInMemoryDatabase("phase4d4_bf_" + Guid.NewGuid().ToString("N")).Options;
+        await using var bfDb = new ApplicationDbContext(bfOpts);
+        bfDb.NewsletterSubscriptions.AddRange(
+            new NewsletterSubscription { Email = "Alpha@Example.Invalid", IsActive = true },
+            new NewsletterSubscription { Email = "alpha@example.invalid", IsActive = true },
+            new NewsletterSubscription { Email = "OptOut@Example.Invalid", IsActive = false },
+            new NewsletterSubscription { Email = "Synced@Example.Invalid", IsActive = true });
+        await bfDb.SaveChangesAsync();
+        var optOutRow = await bfDb.NewsletterSubscriptions.SingleAsync(s => s.Email == "OptOut@Example.Invalid");
+        var syncedRow = await bfDb.NewsletterSubscriptions.SingleAsync(s => s.Email == "Synced@Example.Invalid");
+        bfDb.ContactSyncOutbox.AddRange(
+            new ContactSyncOutbox { SubscriptionId = optOutRow.Id, Email = "optout@example.invalid", Action = "Unsubscribe", Status = "DeadLetter", LastErrorCategory = "ContactSyncDisabled" },
+            new ContactSyncOutbox { SubscriptionId = syncedRow.Id, Email = "synced@example.invalid", Action = "Subscribe", Status = "Synced" });
+        await bfDb.SaveChangesAsync();
+
+        var bfCtrl = new NewsletterController(bfDb, new FakeMail(), mktSyncOnly, cfgSyncOnly);
+        var noConfirm = await bfCtrl.EnqueueSubscriberSync(new SyncEnqueueDto { DryRun = false, Confirmed = false }, CancellationToken.None);
+        Check(noConfirm is BadRequestObjectResult, "sync-enqueue rejects live run without explicit confirmation");
+
+        var dryRes = (OkObjectResult)await bfCtrl.EnqueueSubscriberSync(new SyncEnqueueDto { DryRun = true, Confirmed = false }, CancellationToken.None);
+        var dryJson = System.Text.Json.JsonSerializer.Serialize(dryRes.Value);
+        Check(dryJson.Contains("\"eligibleSubscribeCount\":1")
+              && dryJson.Contains("\"eligibleUnsubscribeCount\":1")
+              && dryJson.Contains("\"duplicateLocalExcluded\":1")
+              && dryJson.Contains("\"alreadyQueuedOrSynced\":1")
+              && dryJson.Contains("\"enqueuedCount\":0")
+              && !dryJson.Contains("example.invalid"),
+            "sync-enqueue dry-run returns exact deduplicated counts with zero PII");
+
+        var disCtrl = new NewsletterController(bfDb, new FakeMail(), realDisabled, cfgDisabled);
+        var disRes = await disCtrl.EnqueueSubscriberSync(new SyncEnqueueDto { DryRun = false, Confirmed = true }, CancellationToken.None);
+        Check((disRes as ObjectResult)?.StatusCode == 503, "sync-enqueue returns 503 when ContactSyncEnabled=false");
+
+        var liveRes = (OkObjectResult)await bfCtrl.EnqueueSubscriberSync(new SyncEnqueueDto { DryRun = false, Confirmed = true }, CancellationToken.None);
+        Check(System.Text.Json.JsonSerializer.Serialize(liveRes.Value).Contains("\"enqueuedCount\":2"),
+            "sync-enqueue queues eligible subscribe + previously disabled unsubscribe");
+
+        // Second run must skip newly queued items (idempotent)
+        var repeatRes = (OkObjectResult)await bfCtrl.EnqueueSubscriberSync(new SyncEnqueueDto { DryRun = false, Confirmed = true }, CancellationToken.None);
+        Check(System.Text.Json.JsonSerializer.Serialize(repeatRes.Value).Contains("\"enqueuedCount\":0"),
+            "repeated sync-enqueue is idempotent (0 duplicates queued)");
+
+        // 11g. Unsubscribe before worker execution suppresses Subscribe without calling Resend
+        var dbNameW = "phase4d4_w_" + Guid.NewGuid().ToString("N");
+        var ws = new ServiceCollection();
+        ws.AddLogging();
+        ws.AddDbContext<ApplicationDbContext>(o => o.UseInMemoryDatabase(dbNameW));
+        var calledProvider = 0;
+        using var httpSpy = new HttpClient(new StubHandler(_ =>
+        {
+            calledProvider++;
+            return new HttpResponseMessage(System.Net.HttpStatusCode.OK) { Content = new StringContent("{\"id\":\"ct_spy\"}", System.Text.Encoding.UTF8, "application/json") };
+        }));
+        ws.AddSingleton<IResendMarketingClient>(new ResendMarketingService(cfgSyncOnly, httpSpy));
+        var wsp = ws.BuildServiceProvider();
+        using (var sc = wsp.CreateScope())
+        {
+            var wdb = sc.ServiceProvider.GetRequiredService<ApplicationDbContext>();
+            var subOff = new NewsletterSubscription { Email = "left@example.invalid", IsActive = false };
+            wdb.NewsletterSubscriptions.Add(subOff);
+            await wdb.SaveChangesAsync();
+            wdb.ContactSyncOutbox.Add(new ContactSyncOutbox
+            {
+                SubscriptionId = subOff.Id,
+                Email = "left@example.invalid",
+                Action = "Subscribe",
+                Status = "Pending",
+                NextAttemptAtUtc = DateTime.UtcNow.AddMinutes(-1)
+            });
+            await wdb.SaveChangesAsync();
+        }
+        var worker4 = ActivatorUtilities.CreateInstance<DellyBelly.API.Middlewares.ContactSyncWorker>(wsp);
+        await worker4.ProcessOnceAsync(CancellationToken.None);
+        using (var sc = wsp.CreateScope())
+        {
+            var wdb = sc.ServiceProvider.GetRequiredService<ApplicationDbContext>();
+            var rowW = await wdb.ContactSyncOutbox.SingleAsync();
+            Check(calledProvider == 0 && rowW.Status == "Synced" && rowW.LastErrorCategory == "SupersededByUnsubscribe",
+                "unsubscribe before worker execution prevents outbound Subscribe call");
+        }
+
+        // 11h. Contact capacity restriction (MaxContacts=1 with 2 active) still allows Unsubscribe reconciliation
+        var capOpts = new DbContextOptionsBuilder<ApplicationDbContext>()
+            .UseInMemoryDatabase("phase4d4_cap_" + Guid.NewGuid().ToString("N")).Options;
+        await using var capDb = new ApplicationDbContext(capOpts);
+        capDb.NewsletterSubscriptions.AddRange(
+            new NewsletterSubscription { Email = "cap1@example.invalid", IsActive = true },
+            new NewsletterSubscription { Email = "cap2@example.invalid", IsActive = true },
+            new NewsletterSubscription { Email = "capunsub@example.invalid", IsActive = false });
+        await capDb.SaveChangesAsync();
+        var capUnsubSub = await capDb.NewsletterSubscriptions.SingleAsync(s => s.Email == "capunsub@example.invalid");
+        capDb.ContactSyncOutbox.Add(new ContactSyncOutbox
+        {
+            SubscriptionId = capUnsubSub.Id,
+            Email = "capunsub@example.invalid",
+            Action = "Unsubscribe",
+            Status = "DeadLetter",
+            LastErrorCategory = "ContactSyncDisabled"
+        });
+        await capDb.SaveChangesAsync();
+        var cfgCap1 = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["ASPNETCORE_ENVIRONMENT"] = "Production",
+            ["Marketing:ApiKey"] = "re_mkt_cap",
+            ["Marketing:SegmentId"] = "seg_cap",
+            ["Marketing:Enabled"] = "true",
+            ["Marketing:ContactSyncEnabled"] = "true",
+            ["Marketing:MaxContacts"] = "1"
+        }).Build();
+        var capCtrl = new NewsletterController(capDb, new FakeMail(), new ResendMarketingService(cfgCap1), cfgCap1);
+        var capRes = (OkObjectResult)await capCtrl.EnqueueSubscriberSync(new SyncEnqueueDto { DryRun = false, Confirmed = true }, CancellationToken.None);
+        var capJson = System.Text.Json.JsonSerializer.Serialize(capRes.Value);
+        Check(capJson.Contains("\"exceedsPlanLimit\":true")
+              && capJson.Contains("\"eligibleSubscribeCount\":0")
+              && capJson.Contains("\"eligibleUnsubscribeCount\":1")
+              && capJson.Contains("\"enqueuedCount\":1"),
+            "contact capacity limit skips new Subscribes but NEVER blocks Unsubscribe reconciliation");
+
         Console.WriteLine("PASS Phase 4D complete");
     }
 
@@ -546,6 +753,57 @@ internal static class Phase4D
                 }));
                 Check(claims.Count(x => x == 1) == 1 && claims.Count(x => x == 0) == 3,
                     "concurrent SQL campaign claim: exactly 1 of 4 independent DbContexts wins");
+
+                // 4b. Cross-instance sp_getapplock blocks concurrent sync-enqueue across independent connections
+                await using (var connA = new Microsoft.Data.SqlClient.SqlConnection(masterCs.ConnectionString))
+                await using (var connB = new Microsoft.Data.SqlClient.SqlConnection(masterCs.ConnectionString))
+                {
+                    await connA.OpenAsync();
+                    await connB.OpenAsync();
+                    await using var txA = connA.BeginTransaction();
+                    await using var txB = connB.BeginTransaction();
+                    await using var cmdA = connA.CreateCommand();
+                    cmdA.Transaction = txA;
+                    cmdA.CommandText = "DECLARE @rc INT; EXEC @rc = sp_getapplock @Resource = N'DellyBelly_ContactSyncBackfill', @LockMode = N'Exclusive', @LockOwner = N'Transaction', @LockTimeout = 0; SELECT @rc;";
+                    var rcA = Convert.ToInt32(await cmdA.ExecuteScalarAsync());
+
+                    await using var cmdB = connB.CreateCommand();
+                    cmdB.Transaction = txB;
+                    cmdB.CommandText = "DECLARE @rc INT; EXEC @rc = sp_getapplock @Resource = N'DellyBelly_ContactSyncBackfill', @LockMode = N'Exclusive', @LockOwner = N'Transaction', @LockTimeout = 0; SELECT @rc;";
+                    var rcB = Convert.ToInt32(await cmdB.ExecuteScalarAsync());
+                    await txB.RollbackAsync();
+                    await txA.RollbackAsync();
+                    Check(rcA >= 0 && rcB < 0, "sp_getapplock blocks concurrent cross-instance sync-enqueue (0 duplicates)");
+                }
+
+                // 4c. Stale worker lease token cannot overwrite newer worker's completion
+                long outboxId;
+                var oldLease = new DateTime(2026, 12, 29, 10, 0, 0, 100, DateTimeKind.Utc);
+                var newLease = new DateTime(2026, 12, 29, 10, 5, 0, 200, DateTimeKind.Utc);
+                await using (var insO = conn.CreateCommand())
+                {
+                    insO.CommandText = "INSERT dbo.ContactSyncOutbox (SubscriptionId,Email,Action,Status,AttemptCount,NextAttemptAtUtc,LockedUntilUtc,UpdatedAtUtc) OUTPUT INSERTED.Id VALUES (1,N'lease@example.invalid',N'Subscribe',N'Processing',2,SYSUTCDATETIME(),@newLease,SYSUTCDATETIME())";
+                    insO.Parameters.AddWithValue("@newLease", newLease);
+                    outboxId = Convert.ToInt64(await insO.ExecuteScalarAsync());
+                }
+                await using (var staleDb = new ApplicationDbContext(efOpts))
+                await using (var freshDb = new ApplicationDbContext(efOpts))
+                {
+                    var oldAttempt = await staleDb.ContactSyncOutbox
+                        .Where(o => o.Id == outboxId && o.Status == "Processing" && o.LockedUntilUtc == oldLease)
+                        .ExecuteUpdateAsync(s => s.SetProperty(x => x.Status, "Retry").SetProperty(x => x.LockedUntilUtc, (DateTime?)null));
+                    var newAttempt = await freshDb.ContactSyncOutbox
+                        .Where(o => o.Id == outboxId && o.Status == "Processing" && o.LockedUntilUtc == newLease)
+                        .ExecuteUpdateAsync(s => s.SetProperty(x => x.Status, "Synced").SetProperty(x => x.LockedUntilUtc, (DateTime?)null));
+                    Check(oldAttempt == 0 && newAttempt == 1,
+                        "stale lease recovery prevents old worker from overwriting newer worker completion");
+                }
+                await using (var delO = conn.CreateCommand())
+                {
+                    delO.CommandText = "DELETE FROM dbo.ContactSyncOutbox WHERE Id = @id";
+                    delO.Parameters.AddWithValue("@id", outboxId);
+                    await delO.ExecuteNonQueryAsync();
+                }
 
                 // 5. Measure actual storage footprint of Phase 4D objects
                 await using (var sz = conn.CreateCommand())
