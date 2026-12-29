@@ -870,6 +870,62 @@ internal static class Phase4D
                     await cleanQa.ExecuteNonQueryAsync();
                 }
 
+                // 4e. Full ContactSyncWorker lifecycle against actual DATETIME2(3) LocalDB columns (reproduces prod Id=1 bug)
+                await using (var seedWorker = conn.CreateCommand())
+                {
+                    seedWorker.CommandText = """
+                        DELETE FROM dbo.ContactSyncOutbox;
+                        DELETE FROM dbo.NewsletterSubscriptions;
+                        INSERT dbo.NewsletterSubscriptions (Email, IsActive, SubscribedAt) VALUES (N'p4d-worker@example.invalid', 1, SYSUTCDATETIME());
+                        DECLARE @sid INT = SCOPE_IDENTITY();
+                        INSERT dbo.ContactSyncOutbox (SubscriptionId, Email, Action, Status, AttemptCount, NextAttemptAtUtc, LockedUntilUtc, UpdatedAtUtc)
+                        VALUES (@sid, N'p4d-worker@example.invalid', N'Subscribe', N'Pending', 0, DATEADD(SECOND, -5, SYSUTCDATETIME()), NULL, SYSUTCDATETIME());
+                        """;
+                    await seedWorker.ExecuteNonQueryAsync();
+                }
+                var wServices = new ServiceCollection();
+                wServices.AddLogging();
+                wServices.AddDbContext<ApplicationDbContext>(o =>
+                    o.UseSqlServer(masterCs.ConnectionString, sql => sql.EnableRetryOnFailure(5, TimeSpan.FromSeconds(30), null)));
+                using var wHttp = new HttpClient(new StubHandler(req =>
+                {
+                    if (req.Method == HttpMethod.Get) return new HttpResponseMessage(System.Net.HttpStatusCode.NotFound);
+                    if (req.Method == HttpMethod.Post && req.RequestUri!.AbsolutePath == "/contacts")
+                        return new HttpResponseMessage(System.Net.HttpStatusCode.Created)
+                        {
+                            Content = new StringContent("{\"id\":\"ct_dt2_verified_1\"}", System.Text.Encoding.UTF8, "application/json")
+                        };
+                    return new HttpResponseMessage(System.Net.HttpStatusCode.OK)
+                    {
+                        Content = new StringContent("{\"id\":\"seg_dt2\"}", System.Text.Encoding.UTF8, "application/json")
+                    };
+                }));
+                var wCfg = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+                {
+                    ["ASPNETCORE_ENVIRONMENT"] = "Production",
+                    ["Marketing:ApiKey"] = "re_mkt_dt2",
+                    ["Marketing:SegmentId"] = "seg_dt2",
+                    ["Marketing:Enabled"] = "true",
+                    ["Marketing:ContactSyncEnabled"] = "true",
+                    ["Marketing:AllowedEnvironment"] = "Production"
+                }).Build();
+                wServices.AddSingleton<IResendMarketingClient>(new ResendMarketingService(wCfg, wHttp));
+                var wProvider = wServices.BuildServiceProvider();
+                var realWorker = ActivatorUtilities.CreateInstance<DellyBelly.API.Middlewares.ContactSyncWorker>(wProvider);
+                var wSynced = await realWorker.ProcessOnceAsync(CancellationToken.None);
+                await using (var verifyScope = wProvider.CreateAsyncScope())
+                {
+                    var vdb = verifyScope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
+                    var vrow = await vdb.ContactSyncOutbox.AsNoTracking().SingleAsync();
+                    Check(wSynced == 1 && vrow.Status == "Synced" && vrow.LockedUntilUtc == null && vrow.ProviderContactId == "ct_dt2_verified_1",
+                        "ContactSyncWorker completes Synced with ProviderContactId against DATETIME2(3) columns");
+                }
+                await using (var cleanW = conn.CreateCommand())
+                {
+                    cleanW.CommandText = "DELETE FROM dbo.ContactSyncOutbox; DELETE FROM dbo.NewsletterSubscriptions;";
+                    await cleanW.ExecuteNonQueryAsync();
+                }
+
                 // 5. Measure actual storage footprint of Phase 4D objects
                 await using (var sz = conn.CreateCommand())
                 {

@@ -15,13 +15,19 @@ public sealed class ContactSyncWorker(
 {
     private const int MaxAttempts = 4;
 
+    // SQL Server ContactSyncOutbox timestamp columns are DATETIME2(3).
+    // Normalize UTC timestamps and lease tokens to exact millisecond precision
+    // so strict equality checks (o.LockedUntilUtc == leaseToken) match every time.
+    private static DateTime TruncateToMilliseconds(DateTime utc) =>
+        new(utc.Ticks - (utc.Ticks % TimeSpan.TicksPerMillisecond), DateTimeKind.Utc);
+
     public async Task<int> ProcessOnceAsync(CancellationToken cancel)
     {
         if (!marketing.IsContactSyncEnabled) return 0;
 
         await using var scope = scopes.CreateAsyncScope();
         var db = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
-        var now = DateTime.UtcNow;
+        var now = TruncateToMilliseconds(DateTime.UtcNow);
 
         // 1. Recover expired processing leases left behind by an IIS recycle or worker crash.
         if (db.Database.IsRelational())
@@ -71,8 +77,8 @@ public sealed class ContactSyncWorker(
         long tickOffset = 0;
         foreach (var id in candidateIds)
         {
-            // Unique millisecond lease token per claimed row (safe for SQL Server datetime2).
-            var leaseToken = now.AddMinutes(2).AddMilliseconds(++tickOffset);
+            // Unique millisecond lease token per claimed row (exact DATETIME2(3) match).
+            var leaseToken = TruncateToMilliseconds(now.AddMinutes(2).AddMilliseconds(++tickOffset));
             if (db.Database.IsRelational())
             {
                 var updated = await db.ContactSyncOutbox
@@ -103,77 +109,94 @@ public sealed class ContactSyncWorker(
         int synced = 0;
         foreach (var (row, leaseToken) in claimed)
         {
-            var normalized = row.Email.Trim().ToLowerInvariant();
-            var isUnsubscribe = row.Action is "Unsubscribe" or "Suppress";
-
-            // 3. Re-check latest consent state and newer outbox actions BEFORE external API mutation.
-            if (!isUnsubscribe)
+            try
             {
-                var sub = await db.NewsletterSubscriptions.AsNoTracking()
-                    .FirstOrDefaultAsync(s => s.Id == row.SubscriptionId || s.Email.ToLower() == normalized, cancel);
-                var hasNewerUnsubscribe = await db.ContactSyncOutbox.AsNoTracking()
-                    .AnyAsync(o => o.Id > row.Id && o.Email.ToLower() == normalized && (o.Action == "Unsubscribe" || o.Action == "Suppress"), cancel);
+                var normalized = row.Email.Trim().ToLowerInvariant();
+                var isUnsubscribe = row.Action is "Unsubscribe" or "Suppress";
 
-                if (sub == null || !sub.IsActive || hasNewerUnsubscribe)
+                // 3. Re-check latest consent state and newer outbox actions BEFORE external API mutation.
+                if (!isUnsubscribe)
                 {
-                    await CompleteWithLeaseAsync(db, row.Id, leaseToken, "Synced", row.ProviderContactId, "SupersededByUnsubscribe", null, cancel);
-                    continue;
-                }
-            }
+                    var sub = await db.NewsletterSubscriptions.AsNoTracking()
+                        .FirstOrDefaultAsync(s => s.Id == row.SubscriptionId || s.Email.ToLower() == normalized, cancel);
+                    var hasNewerUnsubscribe = await db.ContactSyncOutbox.AsNoTracking()
+                        .AnyAsync(o => o.Id > row.Id && o.Email.ToLower() == normalized && (o.Action == "Unsubscribe" || o.Action == "Suppress"), cancel);
 
-            // Stable operation identifier across retries (never changes per attempt).
-            var opKey = $"contact-sync-{row.Id}-{row.Action}";
-            // NO SQL transaction is held during this external HTTP call.
-            var res = await marketing.UpsertContactAsync(row.Email, isUnsubscribe, opKey, cancel);
-
-            // 4. Reconcile consent changes that occurred IN FLIGHT during the provider request.
-            if (!isUnsubscribe && res.Success)
-            {
-                var latestSub = await db.NewsletterSubscriptions.AsNoTracking()
-                    .FirstOrDefaultAsync(s => s.Id == row.SubscriptionId || s.Email.ToLower() == normalized, cancel);
-                if (latestSub != null && !latestSub.IsActive)
-                {
-                    var alreadyQueuedUnsub = await db.ContactSyncOutbox.AsNoTracking()
-                        .AnyAsync(o => o.Email.ToLower() == normalized
-                                       && (o.Action == "Unsubscribe" || o.Action == "Suppress")
-                                       && (o.Status == "Pending" || o.Status == "Processing" || o.Status == "Retry"), cancel);
-                    if (!alreadyQueuedUnsub)
+                    if (sub == null || !sub.IsActive || hasNewerUnsubscribe)
                     {
-                        db.ContactSyncOutbox.Add(new ContactSyncOutbox
-                        {
-                            SubscriptionId = latestSub.Id,
-                            Email = normalized,
-                            Action = "Unsubscribe",
-                            Status = "Pending",
-                            NextAttemptAtUtc = DateTime.UtcNow,
-                            UpdatedAtUtc = DateTime.UtcNow
-                        });
-                        await db.SaveChangesAsync(cancel);
+                        await CompleteWithLeaseAsync(db, row.Id, leaseToken, "Synced", row.ProviderContactId, "SupersededByUnsubscribe", null, logger, cancel);
+                        continue;
                     }
-                    await CompleteWithLeaseAsync(db, row.Id, leaseToken, "Synced", res.ProviderId ?? row.ProviderContactId, "SupersededByUnsubscribe", null, cancel);
-                    continue;
+                }
+
+                // Stable operation identifier across retries (never changes per attempt).
+                var opKey = $"contact-sync-{row.Id}-{row.Action}";
+                // NO SQL transaction is held during this external HTTP call.
+                var res = await marketing.UpsertContactAsync(row.Email, isUnsubscribe, opKey, cancel);
+
+                // 4. Reconcile consent changes that occurred IN FLIGHT during the provider request.
+                if (!isUnsubscribe && res.Success)
+                {
+                    var latestSub = await db.NewsletterSubscriptions.AsNoTracking()
+                        .FirstOrDefaultAsync(s => s.Id == row.SubscriptionId || s.Email.ToLower() == normalized, cancel);
+                    if (latestSub != null && !latestSub.IsActive)
+                    {
+                        var alreadyQueuedUnsub = await db.ContactSyncOutbox.AsNoTracking()
+                            .AnyAsync(o => o.Email.ToLower() == normalized
+                                           && (o.Action == "Unsubscribe" || o.Action == "Suppress")
+                                           && (o.Status == "Pending" || o.Status == "Processing" || o.Status == "Retry"), cancel);
+                        if (!alreadyQueuedUnsub)
+                        {
+                            var unsubNow = TruncateToMilliseconds(DateTime.UtcNow);
+                            db.ContactSyncOutbox.Add(new ContactSyncOutbox
+                            {
+                                SubscriptionId = latestSub.Id,
+                                Email = normalized,
+                                Action = "Unsubscribe",
+                                Status = "Pending",
+                                NextAttemptAtUtc = unsubNow,
+                                UpdatedAtUtc = unsubNow
+                            });
+                            await db.SaveChangesAsync(cancel);
+                        }
+                        await CompleteWithLeaseAsync(db, row.Id, leaseToken, "Synced", res.ProviderId ?? row.ProviderContactId, "SupersededByUnsubscribe", null, logger, cancel);
+                        continue;
+                    }
+                }
+
+                // 5. Persist final outcome with exact lease-ownership verification.
+                if (res.Success)
+                {
+                    var saved = await CompleteWithLeaseAsync(
+                        db, row.Id, leaseToken, "Synced",
+                        res.ProviderId ?? row.ProviderContactId,
+                        res.ErrorCategory, null, logger, cancel);
+                    if (saved) synced++;
+                }
+                else if (res.ErrorCategory is "ClientRejected" or "Unauthorized" || row.AttemptCount >= MaxAttempts)
+                {
+                    await CompleteWithLeaseAsync(db, row.Id, leaseToken, "DeadLetter", row.ProviderContactId, res.ErrorCategory, null, logger, cancel);
+                }
+                else
+                {
+                    var nextAttempt = TruncateToMilliseconds(res.RetryAfterSeconds.HasValue
+                        ? DateTime.UtcNow.AddSeconds(Math.Clamp(res.RetryAfterSeconds.Value, 1, 3600))
+                        : DateTime.UtcNow.AddMinutes(Math.Pow(2, row.AttemptCount)));
+                    await CompleteWithLeaseAsync(db, row.Id, leaseToken, "Retry", row.ProviderContactId, res.ErrorCategory, nextAttempt, logger, cancel);
                 }
             }
-
-            // 5. Persist final outcome with lease-ownership verification.
-            if (res.Success)
+            catch (OperationCanceledException) when (cancel.IsCancellationRequested)
             {
-                var saved = await CompleteWithLeaseAsync(
-                    db, row.Id, leaseToken, "Synced",
-                    res.ProviderId ?? row.ProviderContactId,
-                    res.ErrorCategory, null, cancel);
-                if (saved) synced++;
+                throw;
             }
-            else if (res.ErrorCategory is "ClientRejected" or "Unauthorized" || row.AttemptCount >= MaxAttempts)
+            catch (Exception ex)
             {
-                await CompleteWithLeaseAsync(db, row.Id, leaseToken, "DeadLetter", row.ProviderContactId, res.ErrorCategory, null, cancel);
-            }
-            else
-            {
-                var nextAttempt = res.RetryAfterSeconds.HasValue
-                    ? DateTime.UtcNow.AddSeconds(Math.Clamp(res.RetryAfterSeconds.Value, 1, 3600))
-                    : DateTime.UtcNow.AddMinutes(Math.Pow(2, row.AttemptCount));
-                await CompleteWithLeaseAsync(db, row.Id, leaseToken, "Retry", row.ProviderContactId, res.ErrorCategory, nextAttempt, cancel);
+                logger.LogWarning("Outbox row {Id} processing failed ({Type}).", row.Id, ex.GetType().Name);
+                var status = row.AttemptCount >= MaxAttempts ? "DeadLetter" : "Retry";
+                var nextAttempt = status == "Retry"
+                    ? TruncateToMilliseconds(DateTime.UtcNow.AddMinutes(Math.Pow(2, row.AttemptCount)))
+                    : (DateTime?)null;
+                await CompleteWithLeaseAsync(db, row.Id, leaseToken, status, row.ProviderContactId, "WorkerException", nextAttempt, logger, cancel);
             }
         }
         return synced;
@@ -187,9 +210,10 @@ public sealed class ContactSyncWorker(
         string? providerContactId,
         string? errorCategory,
         DateTime? nextAttemptAtUtc,
+        ILogger logger,
         CancellationToken cancel)
     {
-        var now = DateTime.UtcNow;
+        var now = TruncateToMilliseconds(DateTime.UtcNow);
         if (db.Database.IsRelational())
         {
             var affected = await db.ContactSyncOutbox
@@ -201,12 +225,17 @@ public sealed class ContactSyncWorker(
                     .SetProperty(x => x.LastErrorCategory, errorCategory)
                     .SetProperty(x => x.NextAttemptAtUtc, x => nextAttemptAtUtc ?? x.NextAttemptAtUtc)
                     .SetProperty(x => x.UpdatedAtUtc, now), cancel);
+            if (affected != 1)
+                logger.LogWarning("Outbox lease completion affected {Affected} rows for row {Id} (targetStatus={Status}).", affected, id, status);
             return affected == 1;
         }
 
         var row = await db.ContactSyncOutbox.FirstOrDefaultAsync(o => o.Id == id, cancel);
         if (row == null || row.Status != "Processing" || row.LockedUntilUtc != leaseToken)
+        {
+            logger.LogWarning("Outbox lease completion rejected for row {Id} (targetStatus={Status}).", id, status);
             return false;
+        }
         row.Status = status;
         row.LockedUntilUtc = null;
         if (providerContactId != null) row.ProviderContactId = providerContactId;
