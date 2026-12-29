@@ -20,7 +20,8 @@ namespace DellyBelly.Application.Interfaces
         string? ProviderId,
         string? ProviderStatus,
         string? ErrorCategory,
-        int HttpStatus);
+        int HttpStatus,
+        int? RetryAfterSeconds = null);
 
     public sealed record BroadcastScheduleRequest(
         string FromEmail,
